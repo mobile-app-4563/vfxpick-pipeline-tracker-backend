@@ -1,47 +1,41 @@
+"""Access Provider: menu permissions per role and per department, plus the
+per-department delete / import switches.
+
+Storage (see database/migrations/m015_identity_tables.py):
+    menus                        every sidebar menu (route, label, order)
+    role_menu_permissions        (role_id, menu_id)        allowed menus per role
+    department_menu_permissions  (department_id, menu_id)  allowed menus per department
+    departments.delete_enabled / import_enabled            per-department switches
+                                                           (NULL = follow global)
+    app_settings                 global delete / import switches
+
+A user's effective menus = their role's menus INTERSECT their department's
+menus. A role or department with no rows yet gets defaults (so a brand-new
+role / department never locks its users out). Admin always gets every menu.
+The frontend AccessProvider applies the same rules for the sidebar and route
+guard; ``menu_granted_for_user`` applies them on the server.
+"""
+
 from flask import Blueprint, request
 
 from auth.middleware import token_required
-from common.constants import USER_DEPARTMENTS, USER_ROLES
 from common.audit import ensure_activity_table, fetch_activity_logs
 from common.db_utils import get_user, run_query
 from common.http import failure, success
-from common.options_store import (
-    DEPARTMENT_CATEGORY,
-    ROLE_CATEGORY,
-    list_options,
-    seed_options,
-)
+from database.connection import get_db_cursor
+from users import repository as users_repo
 
 access_bp = Blueprint("access", __name__)
 
-ORDERED_MENU_ROUTES = [
-    "/home",
-    "/dashboard",
-    "/bidding",
-    "/projects",
-    "/production-management",
-    "/assets",
-    "/tasks",
-    "/review",
-    "/feedback",
-    "/reports",
-    "/teams",
-    "/notifications",
-    "/user-register",
-    "/hrms",
-    "/access-provider",
-    "/inventory",
-    "/profile",
-    "/audit-logs",
-]
+USER_MANAGEMENT_ROUTE = "/user-management"
 
-_ARTIST_DEFAULTS = {
-    "/home",
-    "/dashboard",
-    "/tasks",
-    "/notifications",
-    "/profile",
+# Old routes for the "Add Users" menu, accepted from older clients.
+_ROUTE_ALIASES = {
+    "/register": USER_MANAGEMENT_ROUTE,
+    "/user-register": USER_MANAGEMENT_ROUTE,
 }
+
+_ARTIST_DEFAULTS = {"/home", "/dashboard", "/tasks", "/notifications", "/profile"}
 
 _FULL_ACCESS_DEFAULTS = {
     "/home",
@@ -56,7 +50,7 @@ _FULL_ACCESS_DEFAULTS = {
     "/reports",
     "/teams",
     "/notifications",
-    "/user-register",
+    USER_MANAGEMENT_ROUTE,
     "/hrms",
     "/inventory",
     "/profile",
@@ -64,76 +58,395 @@ _FULL_ACCESS_DEFAULTS = {
 
 _FULL_ACCESS_ROLES = {"Supervisor", "Team Lead", "Admin", "Production", "Management"}
 
-_ROUTE_ALIASES = {
-    "/register": "/user-register",
-}
-
 
 def _canonical_route(route):
+    route = (route or "").strip()
     return _ROUTE_ALIASES.get(route, route)
 
 
+def _is_admin(user):
+    role = (user or {}).get("role")
+    return isinstance(role, str) and role.strip().lower() == "admin"
+
+
+# ─── Menus ────────────────────────────────────────────────────────────────────
+
+def _menus():
+    return run_query(
+        "SELECT menu_id, route, label, sort_order FROM menus "
+        "WHERE is_active = 1 ORDER BY sort_order, route",
+        fetch_all=True,
+    ) or []
+
+
+def _menu_routes():
+    return [m["route"] for m in _menus()]
+
+
+def _menu_id_map():
+    return {m["route"]: m["menu_id"] for m in _menus()}
+
+
+# ─── Defaults & invariants ────────────────────────────────────────────────────
+
+def _default_routes_for_role(role, all_routes):
+    if role == "Admin":
+        return sorted(all_routes)
+    if role == "Artist":
+        return sorted(_ARTIST_DEFAULTS & set(all_routes))
+    if role in _FULL_ACCESS_ROLES:
+        return sorted(_FULL_ACCESS_DEFAULTS & set(all_routes))
+    # New / custom roles get every menu until an Admin narrows them down.
+    return sorted(all_routes)
+
+
+def _default_permissions(roles=None):
+    all_routes = _menu_routes()
+    roles = roles or users_repo.list_role_names()
+    return {role: _default_routes_for_role(role, all_routes) for role in roles}
+
+
 def _apply_route_invariants(mapping):
+    all_routes = _menu_routes()
     for role, routes in list(mapping.items()):
         route_set = set(routes or [])
-        # /profile is a personal menu every user needs — never revocable.
-        route_set.add("/profile")
-        if role in _FULL_ACCESS_ROLES:
+        route_set.add("/profile")  # personal menu, never revocable
+        if role in _FULL_ACCESS_ROLES and "/hrms" in all_routes:
             route_set.add("/hrms")
         if role == "Admin":
-            route_set.update(ORDERED_MENU_ROUTES)
+            route_set.update(all_routes)
         mapping[role] = sorted(route_set)
     return mapping
 
 
-def _ensure_table():
-    run_query(
+def _department_menu_defaults():
+    all_routes = _menu_routes()
+    return {dept: list(all_routes) for dept in users_repo.list_department_names()}
+
+
+def _apply_department_route_invariants(mapping):
+    for dept, routes in list(mapping.items()):
+        mapping[dept] = sorted(set(routes or []) | {"/home", "/profile"})
+    return mapping
+
+
+# ─── Role permissions ─────────────────────────────────────────────────────────
+
+def _fetch_permissions():
+    """{role_name: [allowed routes]} for every role."""
+    rows = run_query(
         """
-        CREATE TABLE IF NOT EXISTS role_menu_permissions (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            role VARCHAR(50) NOT NULL,
-            route VARCHAR(100) NOT NULL,
-            is_allowed TINYINT(1) NOT NULL DEFAULT 1,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            UNIQUE KEY uk_role_route (role, route),
-            INDEX idx_role_allowed (role, is_allowed)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        SELECT r.role_name, m.route
+        FROM role_menu_permissions p
+        JOIN roles r ON r.role_id = p.role_id
+        JOIN menus m ON m.menu_id = p.menu_id
+        WHERE p.is_allowed = 1 AND m.is_active = 1
+        """,
+        fetch_all=True,
+    ) or []
+    roles = users_repo.list_role_names()
+    mapping = {role: [] for role in roles}
+    for row in rows:
+        mapping.setdefault(row["role_name"], []).append(row["route"])
+    # Roles without any rows (never configured) get their defaults.
+    defaults = _default_permissions(roles=list(mapping))
+    for role, routes in mapping.items():
+        if not routes:
+            mapping[role] = defaults[role]
+    return _apply_route_invariants(mapping)
+
+
+def _validate_permissions(payload):
+    if not isinstance(payload, dict):
+        return None, "permissions must be an object"
+    known_roles = {name.lower(): name for name in users_repo.list_role_names()}
+    valid_routes = set(_menu_routes())
+    normalized = {}
+    for role, routes in payload.items():
+        if not isinstance(role, str) or not role.strip():
+            return None, "Role names must be non-empty strings"
+        canonical_role = known_roles.get(role.strip().lower())
+        if not canonical_role:
+            return None, f"Unknown role '{role}'"
+        if not isinstance(routes, list):
+            return None, f"Routes for role '{role}' must be a list"
+        role_routes = set()
+        for route in routes:
+            canonical = _canonical_route(route)
+            if canonical not in valid_routes:
+                return None, f"Invalid route '{route}' for role '{role}'"
+            role_routes.add(canonical)
+        normalized[canonical_role] = sorted(role_routes)
+    # Roles the client didn't send (e.g. created after the screen loaded) keep
+    # their current permissions rather than being wiped.
+    current = _fetch_permissions()
+    for role in known_roles.values():
+        normalized.setdefault(role, current.get(role, []))
+    return _apply_route_invariants(normalized), None
+
+
+def _replace_permission_rows(table, owner_col, rows):
+    """Replace every row of a permission table with ``rows`` of
+    (owner_id, menu_id)."""
+    with get_db_cursor(commit=True) as cursor:
+        cursor.execute(f"DELETE FROM {table}")
+        if rows:
+            cursor.executemany(
+                f"INSERT INTO {table} ({owner_col}, menu_id, is_allowed) "
+                "VALUES (%s, %s, 1)",
+                rows,
+            )
+
+
+def _save_permissions(mapping):
+    role_ids = {r["role_name"]: r["role_id"] for r in users_repo.list_roles()}
+    menu_ids = _menu_id_map()
+    rows = [
+        (role_ids[role], menu_ids[route])
+        for role, routes in mapping.items()
+        if role in role_ids
+        for route in routes
+        if route in menu_ids
+    ]
+    _replace_permission_rows("role_menu_permissions", "role_id", rows)
+
+
+def _diff_permissions(previous, current, key="role"):
+    changes = []
+    for owner in sorted(set(previous) | set(current)):
+        prev_routes = set(previous.get(owner, []))
+        curr_routes = set(current.get(owner, []))
+        for route in _menu_routes():
+            old_allowed = route in prev_routes
+            new_allowed = route in curr_routes
+            if old_allowed != new_allowed:
+                changes.append(
+                    {
+                        key: owner,
+                        "route": route,
+                        "oldAllowed": old_allowed,
+                        "newAllowed": new_allowed,
+                    }
+                )
+    return changes
+
+
+# ─── Department permissions ───────────────────────────────────────────────────
+
+def _fetch_department_menu_permissions():
+    """{department_name: [allowed routes]}; unconfigured departments get
+    every menu."""
+    rows = run_query(
         """
-    )
-    run_query(
-        """
-        CREATE TABLE IF NOT EXISTS department_menu_permissions (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            department VARCHAR(50) NOT NULL,
-            route VARCHAR(100) NOT NULL,
-            is_allowed TINYINT(1) NOT NULL DEFAULT 1,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            UNIQUE KEY uk_department_route (department, route),
-            INDEX idx_dept_allowed (department, is_allowed)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """
-    )
-    ensure_activity_table()
+        SELECT d.department_name, m.route
+        FROM department_menu_permissions p
+        JOIN departments d ON d.department_id = p.department_id
+        JOIN menus m ON m.menu_id = p.menu_id
+        WHERE p.is_allowed = 1 AND m.is_active = 1
+        """,
+        fetch_all=True,
+    ) or []
+    mapping = {dept: [] for dept in users_repo.list_department_names()}
+    for row in rows:
+        mapping.setdefault(row["department_name"], []).append(row["route"])
+    all_routes = _menu_routes()
+    for dept, routes in mapping.items():
+        if not routes:
+            mapping[dept] = list(all_routes)
+    return _apply_department_route_invariants(mapping)
+
+
+def _validate_department_menu_permissions(payload):
+    if not isinstance(payload, dict):
+        return None, "departmentMenus must be an object"
+    known = {name.lower(): name for name in users_repo.list_department_names()}
+    valid_routes = set(_menu_routes())
+    normalized = {}
+    for dept, routes in payload.items():
+        if not isinstance(dept, str) or not dept.strip():
+            return None, "Department names must be non-empty strings"
+        canonical_dept = known.get(dept.strip().lower())
+        if not canonical_dept:
+            return None, f"Unknown department '{dept}'"
+        if not isinstance(routes, list):
+            return None, f"Routes for department '{dept}' must be a list"
+        dept_routes = set()
+        for route in routes:
+            canonical = _canonical_route(route)
+            if canonical not in valid_routes:
+                return None, f"Invalid route '{route}' for department '{dept}'"
+            dept_routes.add(canonical)
+        normalized[canonical_dept] = sorted(dept_routes)
+    current = _fetch_department_menu_permissions()
+    for dept in known.values():
+        normalized.setdefault(dept, current.get(dept, []))
+    return _apply_department_route_invariants(normalized), None
+
+
+def _save_department_menu_permissions(mapping):
+    dept_ids = {
+        d["department_name"]: d["department_id"] for d in users_repo.list_departments()
+    }
+    menu_ids = _menu_id_map()
+    rows = [
+        (dept_ids[dept], menu_ids[route])
+        for dept, routes in mapping.items()
+        if dept in dept_ids
+        for route in routes
+        if route in menu_ids
+    ]
+    _replace_permission_rows("department_menu_permissions", "department_id", rows)
+
+
+# ─── Effective access for one user (server-side enforcement) ──────────────────
+
+def allowed_routes_for_user(user):
+    """Set of routes the access matrix grants this user."""
+    if not user:
+        return set()
+    all_routes = _menu_routes()
+    if _is_admin(user):
+        return set(all_routes)
+    role = (user.get("role") or "").strip()
     try:
-        run_query(
-            """
-            DELETE legacy
-            FROM role_menu_permissions AS legacy
-            INNER JOIN role_menu_permissions AS canonical
-                ON canonical.role = legacy.role
-               AND canonical.route = %s
-            WHERE legacy.route = %s
-            """,
-            ("/user-register", "/register"),
-        )
-        run_query(
-            "UPDATE role_menu_permissions SET route = %s WHERE route = %s",
-            ("/user-register", "/register"),
-        )
+        role_rows = run_query(
+            "SELECT m.route FROM role_menu_permissions p "
+            "JOIN menus m ON m.menu_id = p.menu_id "
+            "WHERE p.role_id = %s AND p.is_allowed = 1 AND m.is_active = 1",
+            (user.get("role_id"),),
+            fetch_all=True,
+        ) or []
+        routes = {r["route"] for r in role_rows}
+        if not routes:
+            routes = set(_default_routes_for_role(role, all_routes))
+        routes = set(_apply_route_invariants({role: routes})[role])
+
+        if user.get("department_id") is not None:
+            dept_rows = run_query(
+                "SELECT m.route FROM department_menu_permissions p "
+                "JOIN menus m ON m.menu_id = p.menu_id "
+                "WHERE p.department_id = %s AND p.is_allowed = 1 AND m.is_active = 1",
+                (user.get("department_id"),),
+                fetch_all=True,
+            ) or []
+            dept_routes = {r["route"] for r in dept_rows}
+            if dept_routes:
+                routes &= dept_routes | {"/home", "/profile"}
+        return routes
     except Exception:
-        pass
+        # Permission tables unavailable -> grant nothing; callers fall back to
+        # their own role checks.
+        return set()
+
+
+def menu_granted_for_user(user, route):
+    """True when the Access Provider matrix grants ``route`` to the user."""
+    return _canonical_route(route) in allowed_routes_for_user(user)
+
+
+# ─── Per-department delete / import switches ──────────────────────────────────
+
+_GLOBAL_SWITCH_KEYS = {
+    "delete_enabled": "delete_options_enabled",
+    "import_enabled": "import_options_enabled",
+}
+
+
+def _ensure_settings_table():
+    run_query(
+        """
+        CREATE TABLE IF NOT EXISTS app_settings (
+            setting_key VARCHAR(64) PRIMARY KEY,
+            setting_value VARCHAR(255) NOT NULL,
+            updated_by_user_id VARCHAR(20),
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """
+    )
+
+
+def _global_switch(column):
+    """Global switch value; anything but "0" (including unset) is enabled."""
+    try:
+        _ensure_settings_table()
+        row = run_query(
+            "SELECT setting_value FROM app_settings WHERE setting_key = %s",
+            (_GLOBAL_SWITCH_KEYS[column],),
+            fetch_one=True,
+        )
+        return not (row and row.get("setting_value") == "0")
+    except Exception:
+        return True
+
+
+def _switch_for_department(column, department=None):
+    """A department's own switch when set, otherwise the global one."""
+    if department and department.strip():
+        row = run_query(
+            f"SELECT {column} AS v FROM departments WHERE department_name = %s",
+            (department.strip(),),
+            fetch_one=True,
+        )
+        if row and row["v"] is not None:
+            return bool(row["v"])
+    return _global_switch(column)
+
+
+def _switch_map(column):
+    """{department_name: bool} for every department."""
+    fallback = _global_switch(column)
+    return {
+        d["department_name"]: (fallback if d[column] is None else bool(d[column]))
+        for d in users_repo.list_departments()
+    }
+
+
+def _set_switch(column, user_id, enabled, department=None):
+    """Returns an error message, or None on success."""
+    if department and department.strip():
+        if not users_repo.find_department(department):
+            return f"Unknown department '{department}'"
+        run_query(
+            f"UPDATE departments SET {column} = %s WHERE department_name = %s",
+            (1 if enabled else 0, department.strip()),
+        )
+        return None
+    _ensure_settings_table()
+    run_query(
+        """
+        INSERT INTO app_settings (setting_key, setting_value, updated_by_user_id)
+        VALUES (%s, %s, %s)
+        ON DUPLICATE KEY UPDATE
+            setting_value = VALUES(setting_value),
+            updated_by_user_id = VALUES(updated_by_user_id)
+        """,
+        (_GLOBAL_SWITCH_KEYS[column], "1" if enabled else "0", user_id),
+    )
+    return None
+
+
+def delete_enabled_for_user(user):
+    """True when the user's department has delete enabled (enforced by every
+    DELETE endpoint)."""
+    if not user:
+        return False
+    return _switch_for_department("delete_enabled", user.get("department"))
+
+
+def import_enabled_for_user(user):
+    """True when the user's department has import / create enabled."""
+    if not user:
+        return False
+    return _switch_for_department("import_enabled", user.get("department"))
+
+
+# ─── Audit ────────────────────────────────────────────────────────────────────
+# Audit rows keep role / department / route as text on purpose: history must
+# stay readable after a role, department or menu is renamed or removed.
+
+def _ensure_audit_tables():
+    ensure_activity_table()
     run_query(
         """
         CREATE TABLE IF NOT EXISTS role_menu_permission_audit (
@@ -168,602 +481,20 @@ def _ensure_table():
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """
     )
-    try:
-        has_other_routes = run_query(
-            "SELECT 1 FROM role_menu_permissions WHERE route != %s LIMIT 1",
-            ("/inventory",),
-            fetch_all=True
-        )
-        if has_other_routes:
-            existing = run_query(
-                "SELECT 1 FROM role_menu_permissions WHERE route = %s LIMIT 1",
-                ("/inventory",),
-                fetch_all=True
-            )
-            if not existing:
-                for role in ["Admin", "Production", "Management", "Supervisor", "Team Lead"]:
-                    run_query(
-                        """
-                        INSERT IGNORE INTO role_menu_permissions (role, route, is_allowed)
-                        VALUES (%s, %s, 1)
-                        """,
-                        (role, "/inventory")
-                    )
 
-        has_feedback = run_query(
-            "SELECT 1 FROM role_menu_permissions WHERE route = %s LIMIT 1",
-            ("/feedback",),
-            fetch_all=True,
-        )
-        if not has_feedback:
-            for role in ["Admin", "Production", "Management", "Supervisor", "Team Lead"]:
-                run_query(
-                    """
-                    INSERT IGNORE INTO role_menu_permissions (role, route, is_allowed)
-                    VALUES (%s, %s, 1)
-                    """,
-                    (role, "/feedback"),
-                )
 
-        has_production_management = run_query(
-            "SELECT 1 FROM role_menu_permissions WHERE route = %s LIMIT 1",
-            ("/production-management",),
-            fetch_all=True,
-        )
-        if not has_production_management:
-            for role in ["Admin", "Production", "Management", "Supervisor", "Team Lead"]:
-                run_query(
-                    """
-                    INSERT IGNORE INTO role_menu_permissions (role, route, is_allowed)
-                    VALUES (%s, %s, 1)
-                    """,
-                    (role, "/production-management"),
-                )
-    except Exception:
-        pass
-
-
-_DELETE_ENABLED_KEY = "delete_options_enabled"
-_DELETE_DEPT_PREFIX = "delete_enabled_"
-
-
-def _ensure_settings_table():
-    run_query(
-        """
-        CREATE TABLE IF NOT EXISTS app_settings (
-            setting_key VARCHAR(64) PRIMARY KEY,
-            setting_value VARCHAR(255) NOT NULL,
-            updated_by_user_id VARCHAR(20),
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                ON UPDATE CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """
-    )
-
-
-def _dept_delete_key(department):
-    """Settings key for one department's delete switch (case-insensitive)."""
-    return f"{_DELETE_DEPT_PREFIX}{(department or '').strip().upper()}"
-
-
-def _known_departments():
-    """Ordered list of every department an admin can toggle delete for:
-    fixed pipeline departments + registration options + any department that
-    already exists on a user row (so brand-new departments show up too)."""
-    try:
-        rows = run_query(
-            "SELECT DISTINCT department FROM users "
-            "WHERE department IS NOT NULL AND TRIM(department) <> ''",
-            fetch_all=True,
-        ) or []
-    except Exception:
-        rows = []
-    dynamic = {
-        (r.get("department") or "").strip()
-        for r in rows
-        if (r.get("department") or "").strip()
-    }
-    ordered = []
-    seen = set()
-    for dept in (
-        list(USER_DEPARTMENTS)
-        + list(list_options(DEPARTMENT_CATEGORY) or [])
-        + sorted(dynamic)
-    ):
-        dept = (dept or "").strip()
-        if dept and dept not in seen:
-            ordered.append(dept)
-            seen.add(dept)
-    return ordered
-
-
-def _get_delete_enabled(department=None):
-    """Delete kill-switch, optionally per department.
-
-    With a department, the per-department switch wins (falling back to the
-    legacy global value when that department has no explicit row yet).
-    Without a department, returns the legacy global value. Anything except
-    "0" counts as enabled.
-    """
-    try:
-        _ensure_settings_table()
-        if department and (department or "").strip():
-            rows = run_query(
-                "SELECT setting_value FROM app_settings WHERE setting_key = %s",
-                (_dept_delete_key(department),),
-                fetch_all=True,
-            )
-            if rows:
-                return rows[0].get("setting_value") != "0"
-        rows = run_query(
-            "SELECT setting_value FROM app_settings WHERE setting_key = %s",
-            (_DELETE_ENABLED_KEY,),
-            fetch_all=True,
-        )
-        if rows and rows[0].get("setting_value") == "0":
-            return False
-    except Exception:
-        pass
-    return True
-
-
-def _department_delete_map():
-    """{department: bool} for every known department."""
-    return {
-        dept: _get_delete_enabled(department=dept)
-        for dept in _known_departments()
-    }
-
-
-def _set_delete_enabled(user_id, enabled, department=None):
-    _ensure_settings_table()
-    if department and (department or "").strip():
-        key = _dept_delete_key(department)
-    else:
-        key = _DELETE_ENABLED_KEY
-    run_query(
-        """
-        INSERT INTO app_settings (setting_key, setting_value, updated_by_user_id)
-        VALUES (%s, %s, %s)
-        ON DUPLICATE KEY UPDATE
-            setting_value = VALUES(setting_value),
-            updated_by_user_id = VALUES(updated_by_user_id)
-        """,
-        (key, "1" if enabled else "0", user_id),
-    )
-
-
-def delete_enabled_for_user(user):
-    """True when the user's own department has delete enabled. Used by the
-    DELETE endpoints so the per-department switch is enforced server-side too.
-    Falls back to the legacy global kill-switch for users without a
-    department."""
-    if not user:
-        return False
-    department = (user.get("department") or "").strip()
-    return _get_delete_enabled(department=department or None)
-
-
-# ─── Per-department IMPORT switch (mirrors the delete switch above) ──────────
-# Admin toggles Import File / Paste CSV / create actions per department from
-# the Access Provider screen. Unconfigured departments default to ENABLED so
-# nobody regresses until an Admin explicitly turns the switch off.
-
-_IMPORT_ENABLED_KEY = "import_options_enabled"
-_IMPORT_DEPT_PREFIX = "import_enabled_"
-
-
-def _dept_import_key(department):
-    """Settings key for one department's import switch (case-insensitive)."""
-    return f"{_IMPORT_DEPT_PREFIX}{(department or '').strip().upper()}"
-
-
-def _get_import_enabled(department=None):
-    """Import switch, optionally per department.
-
-    With a department, the per-department switch wins (falling back to the
-    global value when that department has no explicit row yet). Without a
-    department, returns the global value. Anything except "0" counts as
-    enabled (unconfigured = enabled).
-    """
-    try:
-        _ensure_settings_table()
-        if department and (department or "").strip():
-            rows = run_query(
-                "SELECT setting_value FROM app_settings WHERE setting_key = %s",
-                (_dept_import_key(department),),
-                fetch_all=True,
-            )
-            if rows:
-                return rows[0].get("setting_value") != "0"
-        rows = run_query(
-            "SELECT setting_value FROM app_settings WHERE setting_key = %s",
-            (_IMPORT_ENABLED_KEY,),
-            fetch_all=True,
-        )
-        if rows and rows[0].get("setting_value") == "0":
-            return False
-    except Exception:
-        pass
-    return True
-
-
-def _department_import_map():
-    """{department: bool} for every known department."""
-    return {
-        dept: _get_import_enabled(department=dept)
-        for dept in _known_departments()
-    }
-
-
-def _set_import_enabled(user_id, enabled, department=None):
-    _ensure_settings_table()
-    if department and (department or "").strip():
-        key = _dept_import_key(department)
-    else:
-        key = _IMPORT_ENABLED_KEY
-    run_query(
-        """
-        INSERT INTO app_settings (setting_key, setting_value, updated_by_user_id)
-        VALUES (%s, %s, %s)
-        ON DUPLICATE KEY UPDATE
-            setting_value = VALUES(setting_value),
-            updated_by_user_id = VALUES(updated_by_user_id)
-        """,
-        (key, "1" if enabled else "0", user_id),
-    )
-
-
-def import_enabled_for_user(user):
-    """True when the user's own department has import enabled. Used by the
-    create/import endpoints so the per-department switch is enforced
-    server-side too. Falls back to the global switch for users without a
-    department."""
-    if not user:
-        return False
-    department = (user.get("department") or "").strip()
-    return _get_import_enabled(department=department or None)
-
-
-def menu_granted_for_user(user, route):
-    """True when the access matrix grants [route] to the user.
-
-    Mirrors the frontend AccessProvider: the user's effective menus are the
-    INTERSECTION of their role's menu rows and their department's menu rows.
-    Roles or departments with NO configured rows default to EVERY menu (so
-    brand-new roles/departments are never locked out), and Admin is always
-    granted.  Used by data endpoints (e.g. production) so that "giving all
-    permissions" in the Access Provider screen actually opens the screens the
-    admin granted — not just the sidebar entries.
-    """
-    if not user:
-        return False
-    role = (user.get("role") or "").strip()
-    department = (user.get("department") or "").strip()
-    canonical = _canonical_route(route)
-
-    if _is_admin(user):
-        return True
-
-    try:
-        role_rows = run_query(
-            "SELECT route FROM role_menu_permissions "
-            "WHERE role = %s AND is_allowed = 1",
-            (role,),
-            fetch_all=True,
-        ) or []
-        role_routes = {
-            (_canonical_route(r.get("route")) or "").strip()
-            for r in role_rows
-        } - {""}
-        if not role_routes:
-            role_routes = set(ORDERED_MENU_ROUTES)
-        if canonical not in role_routes:
-            return False
-
-        if department:
-            dept_rows = run_query(
-                "SELECT route FROM department_menu_permissions "
-                "WHERE department = %s AND is_allowed = 1",
-                (department,),
-                fetch_all=True,
-            ) or []
-            dept_routes = {
-                (_canonical_route(r.get("route")) or "").strip()
-                for r in dept_rows
-            } - {""}
-            if dept_routes and canonical not in dept_routes:
-                return False
-        return True
-    except Exception:
-        # Tables missing/unavailable → deny so the legacy role/department
-        # gate in the caller still decides.
-        return False
-
-
-def _is_admin(user):
-    role = (user or {}).get("role")
-    return isinstance(role, str) and role.strip().lower() == "admin"
-
-
-def _known_roles():
-    seed_options(ROLE_CATEGORY, USER_ROLES)
-    rows = run_query(
-        """
-        SELECT DISTINCT role
-        FROM users
-        WHERE role IS NOT NULL AND TRIM(role) <> ''
-        """,
-        fetch_all=True,
-    ) or []
-    dynamic_roles = {
-        (r.get("role") or "").strip()
-        for r in rows
-        if (r.get("role") or "").strip()
-    }
-    configured_roles = set(list_options(ROLE_CATEGORY))
-    ordered = []
-    seen = set()
-    for role in USER_ROLES + sorted(configured_roles | dynamic_roles):
-        if role and role not in seen:
-            ordered.append(role)
-            seen.add(role)
-    return ordered
-
-
-def _default_permissions(roles=None):
-    roles = roles or _known_roles()
-    mapping = {}
-    for role in roles:
-        if role == "Artist":
-            mapping[role] = sorted(_ARTIST_DEFAULTS)
-        elif role in ("Supervisor", "Team Lead", "Admin", "Production", "Management"):
-            values = set(_FULL_ACCESS_DEFAULTS)
-            if role == "Admin":
-                values.update(ORDERED_MENU_ROUTES)
-            mapping[role] = sorted(values)
-        else:
-            # New/unknown roles (e.g. a user registered with a brand-new role,
-            # often alongside a new department) get EVERY menu by default so
-            # the new user is never locked out, no matter the department.  The
-            # admin can fine-tune from the Access Provider screen.
-            mapping[role] = sorted(ORDERED_MENU_ROUTES)
-    return mapping
-
-
-def _validate_permissions(payload):
-    if not isinstance(payload, dict):
-        return None, "permissions must be an object"
-
-    valid_routes = set(ORDERED_MENU_ROUTES) | set(_ROUTE_ALIASES.keys())
-    normalized = {}
-
-    for role, routes in payload.items():
-        if not isinstance(role, str) or not role.strip():
-            return None, "Role names must be non-empty strings"
-        if not isinstance(routes, list):
-            return None, f"Routes for role '{role}' must be a list"
-
-        role_routes = []
-        for route in routes:
-            canonical = _canonical_route(route)
-            if canonical not in valid_routes:
-                return None, f"Invalid route '{route}' for role '{role}'"
-            role_routes.append(canonical)
-
-        normalized[role] = sorted(set(role_routes))
-
-    # Roles missing from the payload (e.g. a user registered with a new role
-    # after the admin loaded the screen) get the same defaults as the empty
-    # table path — EVERY menu for unconfigured roles — instead of being wiped
-    # down to only /profile.
-    defaults = _default_permissions(roles=_known_roles())
-    for role in _known_roles():
-        if role not in normalized:
-            normalized[role] = defaults.get(role, sorted(ORDERED_MENU_ROUTES))
-
-    return _apply_route_invariants(normalized), None
-
-
-def _fetch_permissions():
-    rows = run_query(
-        """
-        SELECT role, route
-        FROM role_menu_permissions
-        WHERE is_allowed = 1
-        ORDER BY role, route
-        """,
-        fetch_all=True,
-    ) or []
-
-    if not rows:
-        return _default_permissions()
-
-    role_set = set(_known_roles())
-    for row in rows:
-        role = (row.get("role") or "").strip()
-        if role:
-            role_set.add(role)
-    mapping = {role: [] for role in sorted(role_set)}
-    for row in rows:
-        role = row.get("role")
-        route = _canonical_route(row.get("route"))
-        if role in mapping and route in ORDERED_MENU_ROUTES:
-            mapping[role].append(route)
-
-    # Roles that exist (e.g. a brand-new role a user registered with, often
-    # alongside a new department) but have NO configured permission rows get
-    # the same defaults used when the table is empty — EVERY menu — so the
-    # new user is never locked out regardless of department.
-    defaults = _default_permissions(roles=list(mapping.keys()))
-    for role in list(mapping.keys()):
-        if not mapping[role]:
-            mapping[role] = defaults.get(role, sorted(ORDERED_MENU_ROUTES))
-
-    for role in list(mapping.keys()):
-        mapping[role] = sorted(set(mapping.get(role, [])))
-
-    return _apply_route_invariants(mapping)
-
-
-def _save_permissions(mapping):
-    run_query("DELETE FROM role_menu_permissions")
-    for role, routes in mapping.items():
-        for route in routes:
-            canonical = _canonical_route(route)
-            run_query(
-                """
-                INSERT INTO role_menu_permissions (role, route, is_allowed)
-                VALUES (%s, %s, 1)
-                """,
-                (role, canonical),
-            )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Per-department menu permissions
-#
-# A department's menu switches work like the delete options: they default to
-# ALLOWED for every menu, and the admin can turn a menu OFF for a whole
-# department.  A user's effective menus are the INTERSECTION of their role
-# menus and their department's menus, so a brand-new department (no rows yet)
-# leaves users on their role defaults — exactly what we want when a user is
-# registered with a new department.
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _department_menu_defaults():
-    """Every known department allows every menu by default, so new
-    departments never lock their users out and role defaults apply."""
-    return {dept: list(ORDERED_MENU_ROUTES) for dept in _known_departments()}
-
-
-def _apply_department_route_invariants(mapping):
-    for dept, routes in list(mapping.items()):
-        route_set = set(routes or [])
-        # /home and /profile are personal menus every user needs.
-        route_set.add("/home")
-        route_set.add("/profile")
-        mapping[dept] = sorted(route_set)
-    return mapping
-
-
-def _fetch_department_menu_permissions():
-    """{department: [allowed routes]} for every known department.  Departments
-    without any rows (e.g. brand-new departments) default to every menu."""
-    rows = run_query(
-        """
-        SELECT department, route
-        FROM department_menu_permissions
-        WHERE is_allowed = 1
-        ORDER BY department, route
-        """,
-        fetch_all=True,
-    ) or []
-
-    dept_set = set(_known_departments())
-    for row in rows:
-        dept = (row.get("department") or "").strip()
-        if dept:
-            dept_set.add(dept)
-    mapping = {dept: [] for dept in sorted(dept_set)}
-    for row in rows:
-        dept = (row.get("department") or "").strip()
-        route = _canonical_route(row.get("route"))
-        if dept in mapping and route in ORDERED_MENU_ROUTES:
-            mapping[dept].append(route)
-
-    defaults = _department_menu_defaults()
-    for dept in list(mapping.keys()):
-        if not mapping[dept]:
-            mapping[dept] = defaults.get(dept, list(ORDERED_MENU_ROUTES))
-        mapping[dept] = sorted(set(mapping[dept]))
-
-    return _apply_department_route_invariants(mapping)
-
-
-def _validate_department_menu_permissions(payload):
-    if not isinstance(payload, dict):
-        return None, "departmentMenus must be an object"
-
-    valid_routes = set(ORDERED_MENU_ROUTES) | set(_ROUTE_ALIASES.keys())
-    normalized = {}
-
-    for dept, routes in payload.items():
-        if not isinstance(dept, str) or not dept.strip():
-            return None, "Department names must be non-empty strings"
-        if not isinstance(routes, list):
-            return None, f"Routes for department '{dept}' must be a list"
-
-        dept_routes = []
-        for route in routes:
-            canonical = _canonical_route(route)
-            if canonical not in valid_routes:
-                return None, f"Invalid route '{route}' for department '{dept}'"
-            dept_routes.append(canonical)
-
-        normalized[dept] = sorted(set(dept_routes))
-
-    # Departments missing from the payload (e.g. a new department registered
-    # after the admin loaded the screen) get every menu — role defaults apply
-    # to their users, no lockouts.
-    defaults = _department_menu_defaults()
-    for dept in _known_departments():
-        if dept not in normalized:
-            normalized[dept] = defaults.get(dept, list(ORDERED_MENU_ROUTES))
-
-    return _apply_department_route_invariants(normalized), None
-
-
-def _save_department_menu_permissions(mapping):
-    run_query("DELETE FROM department_menu_permissions")
-    for dept, routes in mapping.items():
-        for route in routes:
-            canonical = _canonical_route(route)
-            run_query(
-                """
-                INSERT INTO department_menu_permissions (department, route, is_allowed)
-                VALUES (%s, %s, 1)
-                """,
-                (dept, canonical),
-            )
-
-
-def _diff_department_menu_permissions(previous, current):
-    changes = []
-    all_depts = sorted(set(previous.keys()) | set(current.keys()))
-    for dept in all_depts:
-        prev_routes = set(previous.get(dept, []))
-        curr_routes = set(current.get(dept, []))
-        for route in ORDERED_MENU_ROUTES:
-            old_allowed = route in prev_routes
-            new_allowed = route in curr_routes
-            if old_allowed != new_allowed:
-                changes.append(
-                    {
-                        "department": dept,
-                        "route": route,
-                        "oldAllowed": old_allowed,
-                        "newAllowed": new_allowed,
-                    }
-                )
-    return changes
-
-
-def _write_department_audit(changed_by_user_id, action, changes):
-    if not changes:
-        return
+def _write_audit(table, owner_col, changed_by_user_id, action, changes, key):
     for change in changes:
         run_query(
-            """
-            INSERT INTO department_menu_permission_audit
-                (changed_by_user_id, action, department, route, old_allowed, new_allowed)
+            f"""
+            INSERT INTO {table}
+                (changed_by_user_id, action, {owner_col}, route, old_allowed, new_allowed)
             VALUES (%s, %s, %s, %s, %s, %s)
             """,
             (
                 changed_by_user_id,
                 action,
-                change["department"],
+                change[key],
                 change["route"],
                 1 if change["oldAllowed"] else 0,
                 1 if change["newAllowed"] else 0,
@@ -771,20 +502,13 @@ def _write_department_audit(changed_by_user_id, action, changes):
         )
 
 
-def _fetch_department_audit_logs(limit=200):
+def _fetch_permission_audit(table, owner_col, entity_type, limit):
     rows = run_query(
-        """
-        SELECT a.id,
-               a.changed_by_user_id,
-               u.name AS changed_by_name,
-               a.action,
-               u.email AS changed_by_username,
-               a.department,
-               a.route,
-               a.old_allowed,
-               a.new_allowed,
-               a.changed_at
-        FROM department_menu_permission_audit a
+        f"""
+        SELECT a.id, a.changed_by_user_id, u.name AS changed_by_name,
+               u.email AS changed_by_username, a.action, a.{owner_col} AS owner,
+               a.route, a.old_allowed, a.new_allowed, a.changed_at
+        FROM {table} a
         LEFT JOIN users u ON u.user_id = a.changed_by_user_id
         ORDER BY a.changed_at DESC, a.id DESC
         LIMIT %s
@@ -792,7 +516,6 @@ def _fetch_department_audit_logs(limit=200):
         (limit,),
         fetch_all=True,
     ) or []
-
     return [
         {
             "id": int(r["id"]),
@@ -800,111 +523,16 @@ def _fetch_department_audit_logs(limit=200):
             "changedByName": r.get("changed_by_name"),
             "changedByUsername": r.get("changed_by_username"),
             "action": r["action"],
-            "role": r.get("department"),
+            "role": r["owner"],
             "route": r["route"],
             "oldAllowed": bool(r["old_allowed"]),
             "newAllowed": bool(r["new_allowed"]),
             "changedAt": r["changed_at"].isoformat() if r.get("changed_at") else None,
             "module": "Access Provider",
-            "entityType": "Department Menu Permission",
+            "entityType": entity_type,
             "entityId": r["route"],
             "details": {
-                "department": r.get("department"),
-                "oldAllowed": bool(r["old_allowed"]),
-                "newAllowed": bool(r["new_allowed"]),
-            },
-        }
-        for r in rows
-    ]
-
-
-def _fetch_all_department_audit_logs(limit=500):
-    logs = _fetch_department_audit_logs(limit=limit)
-    logs.sort(key=lambda row: row.get("changedAt") or "", reverse=True)
-    return logs[:limit]
-
-
-def _diff_permissions(previous, current):
-    changes = []
-    all_roles = sorted(set(previous.keys()) | set(current.keys()))
-    for role in all_roles:
-        prev_routes = set(previous.get(role, []))
-        curr_routes = set(current.get(role, []))
-        for route in ORDERED_MENU_ROUTES:
-            old_allowed = route in prev_routes
-            new_allowed = route in curr_routes
-            if old_allowed != new_allowed:
-                changes.append(
-                    {
-                        "role": role,
-                        "route": route,
-                        "oldAllowed": old_allowed,
-                        "newAllowed": new_allowed,
-                    }
-                )
-    return changes
-
-
-def _write_audit(changed_by_user_id, action, changes):
-    if not changes:
-        return
-    for change in changes:
-        run_query(
-            """
-            INSERT INTO role_menu_permission_audit
-                (changed_by_user_id, action, role, route, old_allowed, new_allowed)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (
-                changed_by_user_id,
-                action,
-                change["role"],
-                change["route"],
-                1 if change["oldAllowed"] else 0,
-                1 if change["newAllowed"] else 0,
-            ),
-        )
-
-
-def _fetch_audit_logs(limit=200):
-    rows = run_query(
-        """
-        SELECT a.id,
-               a.changed_by_user_id,
-               u.name AS changed_by_name,
-               a.action,
-               u.email AS changed_by_username,
-               a.role,
-               a.route,
-               a.old_allowed,
-               a.new_allowed,
-               a.changed_at
-        FROM role_menu_permission_audit a
-        LEFT JOIN users u ON u.user_id = a.changed_by_user_id
-        ORDER BY a.changed_at DESC, a.id DESC
-        LIMIT %s
-        """,
-        (limit,),
-        fetch_all=True,
-    ) or []
-
-    return [
-        {
-            "id": int(r["id"]),
-            "changedByUserId": r["changed_by_user_id"],
-            "changedByName": r.get("changed_by_name"),
-            "changedByUsername": r.get("changed_by_username"),
-            "action": r["action"],
-            "role": r["role"],
-            "route": r["route"],
-            "oldAllowed": bool(r["old_allowed"]),
-            "newAllowed": bool(r["new_allowed"]),
-            "changedAt": r["changed_at"].isoformat() if r.get("changed_at") else None,
-            "module": "Access Provider",
-            "entityType": "Menu Permission",
-            "entityId": r["route"],
-            "details": {
-                "role": r["role"],
+                owner_col: r["owner"],
                 "oldAllowed": bool(r["old_allowed"]),
                 "newAllowed": bool(r["new_allowed"]),
             },
@@ -914,195 +542,194 @@ def _fetch_audit_logs(limit=200):
 
 
 def _fetch_all_audit_logs(limit=500):
-    logs = _fetch_audit_logs(limit=limit)
-    logs.extend(_fetch_department_audit_logs(limit=limit))
+    logs = _fetch_permission_audit(
+        "role_menu_permission_audit", "role", "Menu Permission", limit
+    )
+    logs.extend(
+        _fetch_permission_audit(
+            "department_menu_permission_audit",
+            "department",
+            "Department Menu Permission",
+            limit,
+        )
+    )
     logs.extend(fetch_activity_logs(limit=limit))
     logs.sort(key=lambda row: row.get("changedAt") or "", reverse=True)
     return logs[:limit]
 
 
+# ─── Response payload ─────────────────────────────────────────────────────────
+
+def _access_payload(permissions=None, department_menus=None):
+    permissions = permissions or _fetch_permissions()
+    return {
+        "permissions": permissions,
+        "roles": users_repo.list_role_names(),
+        "routes": _menu_routes(),
+        "menus": [
+            {"route": m["route"], "label": m["label"], "sortOrder": m["sort_order"]}
+            for m in _menus()
+        ],
+        "departmentMenus": department_menus or _fetch_department_menu_permissions(),
+        **_settings_payload(),
+    }
+
+
+# ─── Endpoints ────────────────────────────────────────────────────────────────
+
 @access_bp.route("/permissions", methods=["GET"])
 @token_required
 def get_permissions(current_user_id):
-    _ensure_table()
-    mapping = _fetch_permissions()
-    payload = {
-        "permissions": mapping,
-        "routes": ORDERED_MENU_ROUTES,
-        "roles": sorted(mapping.keys()),
-        "deleteEnabled": _get_delete_enabled(),
-        "departments": _department_delete_map(),
-        "importEnabled": _get_import_enabled(),
-        "importDepartments": _department_import_map(),
-        "departmentMenus": _fetch_department_menu_permissions(),
-    }
-    user = get_user(current_user_id)
-    if _is_admin(user):
+    _ensure_audit_tables()
+    payload = _access_payload()
+    if _is_admin(get_user(current_user_id)):
         payload["logs"] = _fetch_all_audit_logs()
     return success(payload)
+
+
+@access_bp.route("/my-menus", methods=["GET"])
+@token_required
+def my_menus(current_user_id):
+    """Routes the signed-in user may open (same rules the server enforces)."""
+    user = get_user(current_user_id)
+    allowed = allowed_routes_for_user(user)
+    return success({"routes": [r for r in _menu_routes() if r in allowed]})
 
 
 @access_bp.route("/permissions", methods=["PUT"])
 @token_required
 def update_permissions(current_user_id):
-    user = get_user(current_user_id)
-    if not _is_admin(user):
+    if not _is_admin(get_user(current_user_id)):
         return failure("Only Admin can update access permissions.", 403)
-
-    _ensure_table()
+    _ensure_audit_tables()
 
     data = request.get_json(silent=True) or {}
-    permissions = data.get("permissions")
-    normalized, error = _validate_permissions(permissions)
+    normalized, error = _validate_permissions(data.get("permissions"))
     if error:
         return failure(error, 400)
 
-    previous = _fetch_permissions()
-    changes = _diff_permissions(previous, normalized)
-    _save_permissions(normalized)
-    _write_audit(current_user_id, "update", changes)
-
-    # Department menu switches ride along on the same payload.
-    raw_dept_menus = data.get("departmentMenus")
     dept_normalized = None
-    dept_changes = []
-    if raw_dept_menus is not None:
+    if data.get("departmentMenus") is not None:
         dept_normalized, dept_error = _validate_department_menu_permissions(
-            raw_dept_menus
+            data.get("departmentMenus")
         )
         if dept_error:
             return failure(dept_error, 400)
-        previous_dept = _fetch_department_menu_permissions()
-        dept_changes = _diff_department_menu_permissions(
-            previous_dept, dept_normalized
-        )
-        _save_department_menu_permissions(dept_normalized)
-        _write_department_audit(current_user_id, "update", dept_changes)
 
-    logs = _fetch_all_audit_logs()
-    return success(
-        {
-            "permissions": normalized,
-            "roles": sorted(normalized.keys()),
-            "changes": changes,
-            "changedCount": len(changes),
-            "departmentMenus": dept_normalized
-            or _fetch_department_menu_permissions(),
-            "deleteEnabled": _get_delete_enabled(),
-            "departments": _department_delete_map(),
-            "importEnabled": _get_import_enabled(),
-            "importDepartments": _department_import_map(),
-            "logs": logs,
-        }
+    previous = _fetch_permissions()
+    changes = _diff_permissions(previous, normalized, key="role")
+    _save_permissions(normalized)
+    _write_audit(
+        "role_menu_permission_audit", "role", current_user_id, "update", changes, "role"
     )
+
+    if dept_normalized is not None:
+        previous_dept = _fetch_department_menu_permissions()
+        dept_changes = _diff_permissions(previous_dept, dept_normalized, key="department")
+        _save_department_menu_permissions(dept_normalized)
+        _write_audit(
+            "department_menu_permission_audit",
+            "department",
+            current_user_id,
+            "update",
+            dept_changes,
+            "department",
+        )
+
+    payload = _access_payload()
+    payload.update(
+        {"changes": changes, "changedCount": len(changes), "logs": _fetch_all_audit_logs()}
+    )
+    return success(payload)
+
+
+def _settings_payload():
+    return {
+        "deleteEnabled": _global_switch("delete_enabled"),
+        "departments": _switch_map("delete_enabled"),
+        "importEnabled": _global_switch("import_enabled"),
+        "importDepartments": _switch_map("import_enabled"),
+    }
 
 
 @access_bp.route("/settings", methods=["GET"])
 @token_required
 def get_access_settings(current_user_id):
-    """Read access feature flags: the global + per-department delete kill
-    switch and the global + per-department import switch."""
-    _ensure_settings_table()
-    return success(
-        {
-            "deleteEnabled": _get_delete_enabled(),
-            "departments": _department_delete_map(),
-            "importEnabled": _get_import_enabled(),
-            "importDepartments": _department_import_map(),
-        }
-    )
+    """Global + per-department delete and import switches."""
+    return success(_settings_payload())
 
 
 @access_bp.route("/settings", methods=["PUT"])
 @token_required
 def update_access_settings(current_user_id):
-    user = get_user(current_user_id)
-    if not _is_admin(user):
+    if not _is_admin(get_user(current_user_id)):
         return failure("Only Admin can update access settings.", 403)
 
-    _ensure_settings_table()
     data = request.get_json(silent=True) or {}
-
-    # Both feature families live on this endpoint. Each is OPTIONAL and only
-    # validated when present, so the Delete dialog and the Import dialog never
-    # clobber each other (the admin toggles one switch at a time).
+    # Each switch family is optional, so the Delete and Import dialogs never
+    # clobber each other.
     raw_delete = data.get("deleteEnabled")
     raw_import = data.get("importEnabled")
     if raw_delete is None and raw_import is None:
-        return failure(
-            "Provide 'deleteEnabled' and/or 'importEnabled' as a boolean.", 400
-        )
+        return failure("Provide 'deleteEnabled' and/or 'importEnabled' as a boolean.", 400)
     if raw_delete is not None and not isinstance(raw_delete, bool):
         return failure("'deleteEnabled' must be a boolean.", 400)
     if raw_import is not None and not isinstance(raw_import, bool):
         return failure("'importEnabled' must be a boolean.", 400)
 
     department = (data.get("department") or "").strip() or None
-    if raw_delete is not None:
-        _set_delete_enabled(current_user_id, raw_delete, department=department)
-    if raw_import is not None:
-        _set_import_enabled(current_user_id, raw_import, department=department)
-    return success(
-        {
-            "deleteEnabled": _get_delete_enabled(),
-            "departments": _department_delete_map(),
-            "importEnabled": _get_import_enabled(),
-            "importDepartments": _department_import_map(),
-        }
-    )
+    for column, value in (("delete_enabled", raw_delete), ("import_enabled", raw_import)):
+        if value is None:
+            continue
+        error = _set_switch(column, current_user_id, value, department=department)
+        if error:
+            return failure(error, 400)
+    return success(_settings_payload())
 
 
 @access_bp.route("/permissions/reset", methods=["POST"])
 @token_required
 def reset_permissions(current_user_id):
-    user = get_user(current_user_id)
-    if not _is_admin(user):
+    if not _is_admin(get_user(current_user_id)):
         return failure("Only Admin can reset access permissions.", 403)
+    _ensure_audit_tables()
 
-    _ensure_table()
     previous = _fetch_permissions()
-    defaults = _default_permissions()
-    changes = _diff_permissions(previous, defaults)
+    defaults = _apply_route_invariants(_default_permissions())
+    changes = _diff_permissions(previous, defaults, key="role")
     _save_permissions(defaults)
-    _write_audit(current_user_id, "reset", changes)
+    _write_audit(
+        "role_menu_permission_audit", "role", current_user_id, "reset", changes, "role"
+    )
 
     previous_dept = _fetch_department_menu_permissions()
-    dept_defaults = _department_menu_defaults()
-    dept_defaults = _apply_department_route_invariants(dept_defaults)
-    dept_changes = _diff_department_menu_permissions(previous_dept, dept_defaults)
+    dept_defaults = _apply_department_route_invariants(_department_menu_defaults())
+    dept_changes = _diff_permissions(previous_dept, dept_defaults, key="department")
     _save_department_menu_permissions(dept_defaults)
-    _write_department_audit(current_user_id, "reset", dept_changes)
-
-    logs = _fetch_all_audit_logs()
-    return success(
-        {
-            "permissions": defaults,
-            "roles": sorted(defaults.keys()),
-            "changes": changes,
-            "changedCount": len(changes),
-            "departmentMenus": dept_defaults,
-            "deleteEnabled": _get_delete_enabled(),
-            "departments": _department_delete_map(),
-            "importEnabled": _get_import_enabled(),
-            "importDepartments": _department_import_map(),
-            "logs": logs,
-        }
+    _write_audit(
+        "department_menu_permission_audit",
+        "department",
+        current_user_id,
+        "reset",
+        dept_changes,
+        "department",
     )
+
+    payload = _access_payload()
+    payload.update(
+        {"changes": changes, "changedCount": len(changes), "logs": _fetch_all_audit_logs()}
+    )
+    return success(payload)
 
 
 @access_bp.route("/permissions/audit", methods=["GET"])
 @token_required
 def permission_audit(current_user_id):
-    user = get_user(current_user_id)
-    if not _is_admin(user):
+    if not _is_admin(get_user(current_user_id)):
         return failure("Only Admin can view access audit logs.", 403)
-
-    _ensure_table()
-
+    _ensure_audit_tables()
     try:
         limit = int(request.args.get("limit", 200))
     except (TypeError, ValueError):
         limit = 200
-    limit = max(1, min(limit, 1000))
-
-    return success({"logs": _fetch_all_audit_logs(limit)})
+    return success({"logs": _fetch_all_audit_logs(max(1, min(limit, 1000)))})

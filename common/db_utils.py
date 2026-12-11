@@ -76,10 +76,16 @@ def generate_prefixed_id(table_name: str, id_column: str, prefix: str, start_num
 
 @lru_cache(maxsize=64)
 def _cached_user(user_id: str) -> dict | None:
-    """Thread-safe LRU-cached user fetch.  Cache is thread-local per process."""
+    """Thread-safe LRU-cached user fetch.  Cache is thread-local per process.
+
+    Reads the ``user_details`` view so ``role`` / ``department`` come back as
+    names (resolved from the roles / departments tables) alongside their ids.
+    """
     with get_db_cursor() as cursor:
         cursor.execute(
-            "SELECT user_id, name, email, department, role, level, status, avatar, phone, employee_id_ext FROM users WHERE user_id = %s",
+            "SELECT user_id, name, email, role_id, role, department_id, department, "
+            "level, status, avatar, phone, employee_id_ext "
+            "FROM user_details WHERE user_id = %s",
             (user_id,),
         )
         return cursor.fetchone()

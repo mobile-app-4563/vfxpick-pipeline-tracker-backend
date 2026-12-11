@@ -22,16 +22,66 @@ USE vfxpick_pipeline;
 SET FOREIGN_KEY_CHECKS = 0;
 
 -- ============================================================
--- TABLE 1: users  (auth + teams + artist assignment)
--- role/department stored as VARCHAR so auth stays flexible.
+-- IDENTITY & ACCESS  (migration 015)
+-- roles / departments / menus are master tables; users reference them by
+-- numeric id. Read users through the user_details view (role / department
+-- names included).
+--
+-- Upgrading a database created before migration 015: start the backend once
+-- (it converts the old tables, keeping backups), or import
+-- database/migrations/m015_identity_tables.sql from phpMyAdmin in XAMPP.
+-- Then re-run this file.
+-- Statements below that need the new shape are skipped until then.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS roles (
+    role_id     INT AUTO_INCREMENT PRIMARY KEY,
+    role_name   VARCHAR(50)  NOT NULL,
+    description VARCHAR(255) DEFAULT NULL,
+    is_system   TINYINT(1)   NOT NULL DEFAULT 0,   -- built-in role
+    sort_order  INT          NOT NULL DEFAULT 1000,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_roles_name (role_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS departments (
+    department_id   INT AUTO_INCREMENT PRIMARY KEY,
+    department_name VARCHAR(50) NOT NULL,
+    is_pipeline     TINYINT(1)  NOT NULL DEFAULT 0,   -- shot workflow department
+    is_system       TINYINT(1)  NOT NULL DEFAULT 0,
+    delete_enabled  TINYINT(1)  DEFAULT NULL,         -- NULL = follow global switch
+    import_enabled  TINYINT(1)  DEFAULT NULL,         -- NULL = follow global switch
+    sort_order      INT         NOT NULL DEFAULT 1000,
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_departments_name (department_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS menus (
+    menu_id    INT AUTO_INCREMENT PRIMARY KEY,
+    route      VARCHAR(100) NOT NULL,
+    label      VARCHAR(100) NOT NULL,
+    sort_order INT          NOT NULL DEFAULT 1000,
+    is_active  TINYINT(1)   NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_menus_route (route)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    VARCHAR(80) PRIMARY KEY,
+    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ============================================================
+-- TABLE 1: users  (every user, linked to one role and one department)
 -- ============================================================
 CREATE TABLE IF NOT EXISTS users (
     user_id         VARCHAR(20)     PRIMARY KEY,
     name            VARCHAR(100)    NOT NULL,
     email           VARCHAR(150)    NOT NULL UNIQUE,
-    department      VARCHAR(50)     NOT NULL,          -- ROTO | PAINT | MM | COMP | Production | Management
+    role_id         INT             NOT NULL,
+    department_id   INT             NOT NULL,
     password_hash   VARCHAR(255)    NOT NULL,
-    role            VARCHAR(50)     NOT NULL DEFAULT 'Artist', -- Admin|Production|Management|Supervisor|Team Lead|Artist
     level           VARCHAR(20)     DEFAULT NULL,      -- Senior | Mid | Junior (artists only)
     status          ENUM('Active', 'Disabled') NOT NULL DEFAULT 'Active',
     avatar          VARCHAR(10)     DEFAULT '',
@@ -41,9 +91,17 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at      TIMESTAMP       DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 
     INDEX idx_users_email (email),
-    INDEX idx_users_department (department),
-    INDEX idx_users_role (role)
+    CONSTRAINT fk_users_role FOREIGN KEY (role_id)
+        REFERENCES roles (role_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_users_department FOREIGN KEY (department_id)
+        REFERENCES departments (department_id) ON UPDATE CASCADE ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 1 when users already has the new shape (fresh install or migrated).
+SET @identity_ready := (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'role_id'
+);
 
 -- ============================================================
 -- TABLE 2: user_settings  (kept so auth /register keeps working)
@@ -199,18 +257,21 @@ CREATE TABLE IF NOT EXISTS notifications (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ============================================================
--- TABLE 9: role_menu_permissions (Access Provider persistence)
+-- TABLE 9: role_menu_permissions (Access Provider: menus per role)
 -- ============================================================
 CREATE TABLE IF NOT EXISTS role_menu_permissions (
-    id              INT AUTO_INCREMENT PRIMARY KEY,
-    role            VARCHAR(50)     NOT NULL,
-    route           VARCHAR(100)    NOT NULL,
-    is_allowed      BOOLEAN         NOT NULL DEFAULT TRUE,
-    created_at      TIMESTAMP       DEFAULT CURRENT_TIMESTAMP,
-    updated_at      TIMESTAMP       DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-
-    UNIQUE KEY uk_role_route (role, route),
-    INDEX idx_role_allowed (role, is_allowed)
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    role_id    INT        NOT NULL,
+    menu_id    INT        NOT NULL,
+    is_allowed TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_rmp_menu (role_id, menu_id),
+    KEY idx_rmp_menu (menu_id),
+    CONSTRAINT fk_rmp_owner FOREIGN KEY (role_id)
+        REFERENCES roles (role_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT fk_rmp_menu FOREIGN KEY (menu_id)
+        REFERENCES menus (menu_id) ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ============================================================
@@ -232,20 +293,23 @@ CREATE TABLE IF NOT EXISTS role_menu_permission_audit (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ============================================================
--- TABLE 10b: department_menu_permissions (Access Provider persistence)
--- Effective menus = role menus INTERSECT department menus, so both
--- permission sets are stored and enforced together.
+-- TABLE 10b: department_menu_permissions (Access Provider: menus per department)
+-- Effective menus = role menus INTERSECT department menus. A department
+-- with no rows allows every menu.
 -- ============================================================
 CREATE TABLE IF NOT EXISTS department_menu_permissions (
-    id              INT AUTO_INCREMENT PRIMARY KEY,
-    department      VARCHAR(50)     NOT NULL,
-    route           VARCHAR(100)    NOT NULL,
-    is_allowed      BOOLEAN         NOT NULL DEFAULT TRUE,
-    created_at      TIMESTAMP       DEFAULT CURRENT_TIMESTAMP,
-    updated_at      TIMESTAMP       DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-
-    UNIQUE KEY uk_department_route (department, route),
-    INDEX idx_dept_allowed (department, is_allowed)
+    id            INT AUTO_INCREMENT PRIMARY KEY,
+    department_id INT        NOT NULL,
+    menu_id       INT        NOT NULL,
+    is_allowed    TINYINT(1) NOT NULL DEFAULT 1,
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_dmp_menu (department_id, menu_id),
+    KEY idx_dmp_menu (menu_id),
+    CONSTRAINT fk_dmp_owner FOREIGN KEY (department_id)
+        REFERENCES departments (department_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT fk_dmp_menu FOREIGN KEY (menu_id)
+        REFERENCES menus (menu_id) ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ============================================================
@@ -289,7 +353,54 @@ CREATE TABLE IF NOT EXISTS activity_audit_log (
 -- password for all seed users: password123
 -- ============================================================
 
-INSERT IGNORE INTO users (user_id, name, email, department, password_hash, role, level, status, avatar) VALUES
+-- Master data (safe on any database shape).
+INSERT INTO roles (role_name, is_system, sort_order) VALUES
+('Admin', 1, 10), ('Production', 1, 20), ('Management', 1, 30),
+('Supervisor', 1, 40), ('Team Lead', 1, 50), ('Artist', 1, 60)
+ON DUPLICATE KEY UPDATE is_system = 1, sort_order = VALUES(sort_order);
+
+INSERT INTO departments (department_name, is_pipeline, is_system, sort_order) VALUES
+('ROTO', 1, 1, 10), ('PAINT', 1, 1, 20), ('MM', 1, 1, 30), ('COMP', 1, 1, 40),
+('Production', 0, 1, 50), ('Management', 0, 1, 60)
+ON DUPLICATE KEY UPDATE is_system = 1, sort_order = VALUES(sort_order),
+    is_pipeline = GREATEST(is_pipeline, VALUES(is_pipeline));
+
+INSERT INTO menus (route, label, sort_order) VALUES
+('/home', 'Home', 10),
+('/dashboard', 'Dashboard', 20),
+('/bidding', 'Bidding', 30),
+('/projects', 'Projects', 40),
+('/production-management', 'Production Management', 50),
+('/assets', 'Assets', 60),
+('/tasks', 'Tasks', 70),
+('/review', 'Review', 80),
+('/feedback', 'Feedback', 90),
+('/reports', 'Reports', 100),
+('/teams', 'Teams', 110),
+('/notifications', 'Notifications', 120),
+('/user-management', 'User Management', 130),
+('/hrms', 'HRMS', 140),
+('/access-provider', 'Access Provider', 150),
+('/inventory', 'Inventory', 160),
+('/profile', 'My Profile', 170),
+('/audit-logs', 'Audit Logs', 180)
+ON DUPLICATE KEY UPDATE label = VALUES(label), sort_order = VALUES(sort_order);
+
+-- Seed users are staged by role / department NAME, then inserted with the
+-- matching ids (only once users has the new shape).
+CREATE TEMPORARY TABLE IF NOT EXISTS seed_users (
+    user_id       VARCHAR(20),
+    name          VARCHAR(100),
+    email         VARCHAR(150),
+    department    VARCHAR(50),
+    password_hash VARCHAR(255),
+    role          VARCHAR(50),
+    level         VARCHAR(20),
+    status        VARCHAR(10),
+    avatar        VARCHAR(10)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO seed_users (user_id, name, email, department, password_hash, role, level, status, avatar) VALUES
 ('USR001', 'Admin',           'admin@vfxpick.com',    'Production', '$2b$12$VkM9exoH3DptxS06euqDb.9iDtake4NljaR2WeykTWb0SSMCII4zq', 'Admin',      NULL,     'Active', 'AD'),
 ('USR002', 'Production Head',  'prod@vfxpick.com',     'Production', '$2b$12$VkM9exoH3DptxS06euqDb.9iDtake4NljaR2WeykTWb0SSMCII4zq', 'Production', NULL,     'Active', 'PH'),
 ('USR003', 'Roto Supervisor',  'roto.sup@vfxpick.com', 'ROTO',      '$2b$12$VkM9exoH3DptxS06euqDb.9iDtake4NljaR2WeykTWb0SSMCII4zq', 'Supervisor', NULL,     'Active', 'RS'),
@@ -300,6 +411,18 @@ INSERT IGNORE INTO users (user_id, name, email, department, password_hash, role,
 ('USR008', 'Gowthaman',        'gowtham@vfxpick.com',  'COMP',       '$2b$12$VkM9exoH3DptxS06euqDb.9iDtake4NljaR2WeykTWb0SSMCII4zq', 'Artist',     'Senior', 'Active', 'GO'),
 ('USR009', 'Ravi',             'ravi@vfxpick.com',     'MM',         '$2b$12$VkM9exoH3DptxS06euqDb.9iDtake4NljaR2WeykTWb0SSMCII4zq', 'Artist',     'Junior', 'Active', 'RA'),
 ('USR010', 'MM Lead',          'mm.lead@vfxpick.com',  'MM',         '$2b$12$VkM9exoH3DptxS06euqDb.9iDtake4NljaR2WeykTWb0SSMCII4zq', 'Team Lead',  NULL,     'Active', 'ML');
+
+SET @sql := IF(@identity_ready = 1,
+    'INSERT IGNORE INTO users
+        (user_id, name, email, role_id, department_id, password_hash, level, status, avatar)
+     SELECT s.user_id, s.name, s.email, r.role_id, d.department_id,
+            s.password_hash, s.level, s.status, s.avatar
+     FROM seed_users s
+     JOIN roles r       ON r.role_name       = s.role       COLLATE utf8mb4_unicode_ci
+     JOIN departments d ON d.department_name = s.department COLLATE utf8mb4_unicode_ci',
+    'SELECT ''users seed skipped: start the backend once to run migration 015'' AS note');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+DROP TEMPORARY TABLE IF EXISTS seed_users;
 
 INSERT IGNORE INTO user_settings (user_id) VALUES
 ('USR001'), ('USR002'), ('USR003'), ('USR004'), ('USR005'),
@@ -380,98 +503,52 @@ INSERT IGNORE INTO notifications (id, user_id, message, type, is_read, timestamp
 ('NTF002', 'USR003', 'Shot CYB_010_0010 submitted for QC by Sunil Kumar.', 'QC Submitted',  FALSE, DATE_SUB(NOW(), INTERVAL 1 HOUR));
 
 -- ============================================================
--- ACCESS PROVIDER SEED (current route flow)
--- Admin: full access including Access Provider.
--- Production/Management/Supervisor/Team Lead: full module access minus Access Provider.
+-- ACCESS PROVIDER SEED
+-- Admin: every menu.
+-- Production/Management/Supervisor/Team Lead: every module except
+--   User Management, Access Provider and Audit Logs (grant them from the
+--   Access Provider screen).
 -- Artist: restricted menu.
+-- A missing row means "not allowed", so this seed runs ONLY while the table
+-- is empty - re-running this file never re-grants a menu an Admin removed.
 -- ============================================================
-INSERT IGNORE INTO role_menu_permissions (role, route, is_allowed) VALUES
--- Admin
-('Admin', '/home', TRUE),
-('Admin', '/dashboard', TRUE),
-('Admin', '/bidding', TRUE),
-('Admin', '/projects', TRUE),
-('Admin', '/assets', TRUE),
-('Admin', '/tasks', TRUE),
-('Admin', '/review', TRUE),
-('Admin', '/feedback', TRUE),
-('Admin', '/reports', TRUE),
-('Admin', '/teams', TRUE),
-('Admin', '/notifications', TRUE),
-('Admin', '/hrms', TRUE),
-('Admin', '/inventory', TRUE),
-('Admin', '/production-management', TRUE),
-('Admin', '/access-provider', TRUE),
+SET @sql := IF(@identity_ready = 1,
+    'INSERT INTO role_menu_permissions (role_id, menu_id, is_allowed)
+     SELECT r.role_id, m.menu_id, 1
+     FROM roles r
+     CROSS JOIN menus m
+     CROSS JOIN (SELECT COUNT(*) AS n FROM role_menu_permissions) existing
+     WHERE existing.n = 0
+       AND (
+            r.role_name = ''Admin''
+         OR (r.role_name IN (''Production'', ''Management'', ''Supervisor'', ''Team Lead'')
+             AND m.route NOT IN (''/user-management'', ''/access-provider'', ''/audit-logs''))
+         OR (r.role_name = ''Artist''
+             AND m.route IN (''/home'', ''/dashboard'', ''/tasks'', ''/notifications'', ''/profile''))
+       )',
+    'SELECT ''permission seed skipped: start the backend once to run migration 015'' AS note');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
--- Production
-('Production', '/home', TRUE),
-('Production', '/dashboard', TRUE),
-('Production', '/bidding', TRUE),
-('Production', '/projects', TRUE),
-('Production', '/assets', TRUE),
-('Production', '/tasks', TRUE),
-('Production', '/review', TRUE),
-('Production', '/feedback', TRUE),
-('Production', '/reports', TRUE),
-('Production', '/teams', TRUE),
-('Production', '/notifications', TRUE),
-('Production', '/hrms', TRUE),
-('Production', '/inventory', TRUE),
-('Production', '/production-management', TRUE),
+-- The user_details view: users with their role / department names.
+SET @sql := IF(@identity_ready = 1,
+    'CREATE OR REPLACE VIEW user_details AS
+     SELECT u.user_id, u.name, u.email,
+            u.role_id, r.role_name AS role,
+            u.department_id, d.department_name AS department,
+            u.password_hash, u.level, u.status, u.avatar, u.phone,
+            u.employee_id_ext, u.created_at, u.updated_at
+     FROM users u
+     JOIN roles r ON r.role_id = u.role_id
+     JOIN departments d ON d.department_id = u.department_id',
+    'SELECT 1');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
--- Management
-('Management', '/home', TRUE),
-('Management', '/dashboard', TRUE),
-('Management', '/bidding', TRUE),
-('Management', '/projects', TRUE),
-('Management', '/assets', TRUE),
-('Management', '/tasks', TRUE),
-('Management', '/review', TRUE),
-('Management', '/feedback', TRUE),
-('Management', '/reports', TRUE),
-('Management', '/teams', TRUE),
-('Management', '/notifications', TRUE),
-('Management', '/hrms', TRUE),
-('Management', '/inventory', TRUE),
-('Management', '/production-management', TRUE),
-
--- Supervisor
-('Supervisor', '/home', TRUE),
-('Supervisor', '/dashboard', TRUE),
-('Supervisor', '/bidding', TRUE),
-('Supervisor', '/projects', TRUE),
-('Supervisor', '/assets', TRUE),
-('Supervisor', '/tasks', TRUE),
-('Supervisor', '/review', TRUE),
-('Supervisor', '/feedback', TRUE),
-('Supervisor', '/reports', TRUE),
-('Supervisor', '/teams', TRUE),
-('Supervisor', '/notifications', TRUE),
-('Supervisor', '/hrms', TRUE),
-('Supervisor', '/inventory', TRUE),
-('Supervisor', '/production-management', TRUE),
-
--- Team Lead
-('Team Lead', '/home', TRUE),
-('Team Lead', '/dashboard', TRUE),
-('Team Lead', '/bidding', TRUE),
-('Team Lead', '/projects', TRUE),
-('Team Lead', '/assets', TRUE),
-('Team Lead', '/tasks', TRUE),
-('Team Lead', '/review', TRUE),
-('Team Lead', '/feedback', TRUE),
-('Team Lead', '/reports', TRUE),
-('Team Lead', '/teams', TRUE),
-('Team Lead', '/notifications', TRUE),
-('Team Lead', '/hrms', TRUE),
-('Team Lead', '/inventory', TRUE),
-('Team Lead', '/production-management', TRUE),
-
--- Artist
-('Artist', '/home', TRUE),
-('Artist', '/dashboard', TRUE),
-('Artist', '/tasks', TRUE),
-('Artist', '/notifications', TRUE);
+-- A fresh install already has the migration-015 shape; record it so the
+-- backend doesn't try to convert again.
+SET @sql := IF(@identity_ready = 1,
+    'INSERT IGNORE INTO schema_migrations (version) VALUES (''015_identity_tables'')',
+    'SELECT 1');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 -- ============================================================
 -- IDEMPOTENT UPGRADES FOR EXISTING INSTALLATIONS
@@ -698,13 +775,5 @@ UPDATE production_grid SET wip_eta = NULL WHERE wip_eta < '1900-01-01';
 UPDATE production_grid SET delivered_on = NULL WHERE delivered_on < '1900-01-01';
 UPDATE production_grid SET fl_eta = NULL WHERE fl_eta < '1900-01-01';
 UPDATE shots SET starting_date = NULL WHERE starting_date < '1900-01-01';
-
--- Restore the production-management permissions without changing explicit denies.
-INSERT IGNORE INTO role_menu_permissions (role, route, is_allowed) VALUES
-    ('Admin', '/production-management', TRUE),
-    ('Production', '/production-management', TRUE),
-    ('Management', '/production-management', TRUE),
-    ('Supervisor', '/production-management', TRUE),
-    ('Team Lead', '/production-management', TRUE);
 
 SET FOREIGN_KEY_CHECKS = 1;

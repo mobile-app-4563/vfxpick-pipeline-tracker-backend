@@ -64,7 +64,7 @@ def list_items(current_user_id):
 @token_required
 def list_assignable_users(current_user_id):
     rows = run_query(
-        "SELECT user_id, name, department, role FROM users WHERE status = 'Active' ORDER BY name",
+        "SELECT user_id, name, department, role FROM user_details WHERE status = 'Active' ORDER BY name",
         fetch_all=True
     ) or []
     return success({

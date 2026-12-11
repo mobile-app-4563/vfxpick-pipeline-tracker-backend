@@ -325,7 +325,7 @@ def artist_performance(_current_user_id):
                COUNT(s.shot_id) AS total_shots,
                COALESCE(SUM(s.mandays), 0) AS total_mandays,
                SUM(CASE WHEN s.supervisor_status = 'Approved' THEN 1 ELSE 0 END) AS approved_shots
-        FROM users u
+        FROM user_details u
         LEFT JOIN shots s ON s.artist_id = u.user_id
         WHERE u.role = 'Artist' AND u.status = 'Active'
         GROUP BY u.user_id, u.name, u.department

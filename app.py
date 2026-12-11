@@ -95,6 +95,12 @@ def create_app() -> Flask:
 
         return response
 
+    # Bring the schema up to date before serving (idempotent; see
+    # database/migrations). Fails loudly: every module depends on it.
+    from database.migrations import run_pending_migrations
+
+    run_pending_migrations()
+
     # Register Blueprints
     from auth.routes import auth_bp
     from bidding.routes import bidding_bp
@@ -112,8 +118,10 @@ def create_app() -> Flask:
     from inventory.routes import inventory_bp
     from feedback.routes import feedback_bp
     from production.routes import production_bp
+    from users.routes import users_bp
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
+    app.register_blueprint(users_bp, url_prefix="/api/users")
     app.register_blueprint(bidding_bp, url_prefix="/api/bidding")
     app.register_blueprint(dashboard_bp, url_prefix="/api/dashboard")
     app.register_blueprint(projects_bp, url_prefix="/api/projects")

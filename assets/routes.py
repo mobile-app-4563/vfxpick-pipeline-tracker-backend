@@ -85,7 +85,7 @@ def add_asset(current_user_id):
             if dept_parts:
                 supervisors = run_query(
                     f"""
-                    SELECT user_id FROM users
+                    SELECT user_id FROM user_details
                     WHERE department IN ({', '.join(['%s'] * len(dept_parts))}) AND role IN ('Supervisor', 'Team Lead') AND status = 'Active'
                     """,
                     tuple(dept_parts),

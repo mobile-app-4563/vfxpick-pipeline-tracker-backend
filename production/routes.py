@@ -26,6 +26,7 @@ from common.db_utils import (
 )
 from common.http import failure, success
 from database.connection import get_db
+from production import grid_filters
 
 production_bp = Blueprint("production", __name__)
 
@@ -82,30 +83,116 @@ def _grid_to_json(row, sno):
     }
 
 
+_GRID_SELECT = """
+    SELECT grid_id, coordinator, month, shots_received_date, client_for_ref,
+           client_name, show_name, wip_eta, eta, shot_code, frames, tasks,
+           review_notes, status, delivered_on, work_station, shot_mandays,
+           approved_client_md, fl_eta, fl_mandays, created_at
+    FROM production_grid
+    ORDER BY created_at ASC,
+             CAST(SUBSTRING(grid_id, 5) AS UNSIGNED) ASC
+"""
+
+# Upper bound for one scroll page, so a bad client can't ask for everything
+# through the paged path (omit ``limit`` to get the full grid on purpose).
+_GRID_MAX_PAGE = 500
+
+
 @production_bp.route("/grid", methods=["GET"])
 @token_required
 def get_production_grid(current_user_id):
-    """Get the full production management grid (all rows, own table)."""
+    """Get the production management grid, optionally filtered and paged.
+
+    Query params (all optional):
+      limit   - rows per page (infinite scroll sends 15). Omitted = all rows.
+      offset  - rows to skip in the filtered result.
+      filters - JSON, see ``grid_filters.parse_filters``.
+
+    ``sNo`` stays the row's position in the full, unfiltered grid (as before),
+    so a row keeps its S No whatever filter is active. Filtering runs in
+    Python with the same rules the frontend used, so results are unchanged.
+    """
     user = get_user(current_user_id)
     if not _accessible_roles(user):
         return failure("Access denied", 403)
 
-    query = """
-        SELECT grid_id, coordinator, month, shots_received_date, client_for_ref,
-               client_name, show_name, wip_eta, eta, shot_code, frames, tasks,
-               review_notes, status, delivered_on, work_station, shot_mandays,
-               approved_client_md, fl_eta, fl_mandays, created_at
-        FROM production_grid
-        ORDER BY created_at ASC,
-                 CAST(SUBSTRING(grid_id, 5) AS UNSIGNED) ASC
-    """
+    limit = request.args.get("limit", type=int)
+    offset = max(request.args.get("offset", type=int, default=0), 0)
+    if limit is not None:
+        limit = min(max(limit, 1), _GRID_MAX_PAGE)
 
     try:
-        rows = run_query(query, fetch_all=True)
+        filters = grid_filters.parse_filters(request.args.get("filters"))
+    except (ValueError, TypeError) as e:
+        return failure(f"Invalid filters: {e}", 400)
+
+    try:
+        rows = run_query(_GRID_SELECT, fetch_all=True) or []
         grid = [_grid_to_json(row, idx + 1) for idx, row in enumerate(rows)]
-        return success({"rows": grid, "total": len(grid)})
+        if grid_filters.has_active_filters(filters):
+            grid = [r for r in grid if grid_filters.row_matches(r, filters)]
+
+        total = len(grid)
+        if limit is None:
+            page = grid[offset:]
+        else:
+            page = grid[offset:offset + limit]
+
+        return success({
+            "rows": page,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "hasMore": offset + len(page) < total,
+        })
     except Exception as e:
         return failure(f"Failed to fetch production grid: {e}", 500)
+
+
+# Columns whose distinct values feed the filter dialog's chip lists.
+_FILTER_OPTION_COLUMNS = {
+    "coordinator": "coordinator",
+    "month": "month",
+    "status": "status",
+    "workStation": "work_station",
+    "tasks": "tasks",
+}
+
+
+@production_bp.route("/grid/filter-options", methods=["GET"])
+@token_required
+def get_production_grid_filter_options(current_user_id):
+    """Distinct values for the filter dialog's chips.
+
+    The grid only holds the rows scrolled so far, so the dialog can no longer
+    build its option lists from them. Review notes come with a row count
+    because the dialog ranks them by frequency.
+    """
+    user = get_user(current_user_id)
+    if not _accessible_roles(user):
+        return failure("Access denied", 403)
+
+    try:
+        values = {}
+        for key, column in _FILTER_OPTION_COLUMNS.items():
+            rows = run_query(
+                f"SELECT DISTINCT TRIM({column}) AS v FROM production_grid "
+                f"WHERE {column} IS NOT NULL AND TRIM({column}) <> ''",
+                fetch_all=True,
+            ) or []
+            values[key] = [r["v"] for r in rows]
+
+        note_rows = run_query(
+            "SELECT TRIM(review_notes) AS v, COUNT(*) AS n FROM production_grid "
+            "WHERE review_notes IS NOT NULL AND TRIM(review_notes) <> '' "
+            "GROUP BY TRIM(review_notes)",
+            fetch_all=True,
+        ) or []
+        review_notes = [{"value": r["v"], "count": int(r["n"])} for r in note_rows]
+
+        return success({"values": values, "reviewNotes": review_notes})
+    except Exception as e:
+        return failure(f"Failed to fetch filter options: {e}", 500)
 
 
 @production_bp.route("/pickouts", methods=["GET"])

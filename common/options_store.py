@@ -1,9 +1,12 @@
+"""Lookup values for workflow dropdowns (statuses, artist levels, ...).
+
+Roles and departments are NOT stored here: they have their own ``roles`` and
+``departments`` tables (see users/repository.py).
+"""
+
 from common.db_utils import run_query
 
 
-ROLE_CATEGORY = "role"
-DEPARTMENT_CATEGORY = "department"
-PIPELINE_DEPARTMENT_CATEGORY = "pipelineDepartment"
 ARTIST_LEVEL_CATEGORY = "artistLevel"
 SHOT_STATUS_CATEGORY = "shotStatus"
 SUPERVISOR_STATUS_CATEGORY = "supervisorStatus"
@@ -64,21 +67,8 @@ def list_options(category):
 
 
 def effective_pipeline_departments():
-    """Static DEPARTMENTS + dynamically added pipeline department options.
+    """Every shot-pipeline department (``departments.is_pipeline = 1``),
+    including ones added at runtime. Create/upsert validation uses this."""
+    from users.repository import list_department_names
 
-    ``common.constants.DEPARTMENTS`` is a hard-coded default list, but
-    departments added at runtime via ``POST /auth/departments`` only live in
-    the option store.  Create/upsert validation must accept those too, so this
-    helper returns the merged, de-duplicated list.
-    """
-    from common.constants import DEPARTMENTS
-
-    ordered = []
-    seen = set()
-    for value in list(DEPARTMENTS) + list_options(PIPELINE_DEPARTMENT_CATEGORY):
-        value = (value or "").strip()
-        if not value or value in seen:
-            continue
-        ordered.append(value)
-        seen.add(value)
-    return ordered
+    return list_department_names(pipeline_only=True)

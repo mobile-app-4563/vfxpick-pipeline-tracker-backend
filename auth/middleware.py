@@ -28,6 +28,19 @@ def token_required(handler):
         except jwt.InvalidTokenError:
             return failure("Token is invalid", 401)
 
+        # A user removed or disabled in User Management loses access right
+        # away instead of when their token expires. get_user is cached and the
+        # cache is cleared whenever a user is updated.
+        from common.db_utils import get_user
+
+        user = get_user(current_user_id)
+        if not user:
+            return failure("This account no longer exists.", 401)
+        if user.get("status") == "Disabled":
+            return failure(
+                "This account has been disabled. Please contact the administrator.", 401
+            )
+
         return handler(current_user_id, *args, **kwargs)
 
     return decorated

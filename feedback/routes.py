@@ -54,7 +54,7 @@ def _notify_concern_team(shot, current_user_id, message):
         placeholders = ", ".join(["%s"] * len(dept_parts))
         dept_rows = run_query(
             f"""
-            SELECT user_id FROM users
+            SELECT user_id FROM user_details
             WHERE department IN ({placeholders}) AND role IN ('Supervisor', 'Team Lead') AND status = 'Active'
             """,
             tuple(dept_parts),
@@ -65,7 +65,7 @@ def _notify_concern_team(shot, current_user_id, message):
 
     broad_rows = run_query(
         """
-        SELECT user_id FROM users
+        SELECT user_id FROM user_details
         WHERE role IN ('Admin', 'Production', 'Management') AND status = 'Active'
         """,
         fetch_all=True,

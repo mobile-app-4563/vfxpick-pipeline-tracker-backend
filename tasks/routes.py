@@ -49,7 +49,7 @@ def _notify_department_supervisors(department, message, notif_type):
     placeholders = ", ".join(["%s"] * len(dept_parts))
     supervisors = run_query(
         f"""
-        SELECT user_id FROM users
+        SELECT user_id FROM user_details
         WHERE department IN ({placeholders}) AND role IN ('Supervisor', 'Team Lead') AND status = 'Active'
         """,
         tuple(dept_parts),

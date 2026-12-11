@@ -6,49 +6,20 @@ COMP) along with their experience level, to give visibility of team structure.
 
 from flask import Blueprint, request
 
-import bcrypt
-
 from auth.middleware import token_required
-from access.routes import menu_granted_for_user
-from common.constants import (
-    ARTIST_LEVELS,
-    BROAD_ACCESS_ROLES,
-    DEPARTMENTS,
-    USER_DEPARTMENTS,
-    USER_ROLES,
-)
+from access.routes import delete_enabled_for_user, menu_granted_for_user
+from common.constants import ARTIST_LEVELS, BROAD_ACCESS_ROLES
 from common.audit import write_activity_log
-from common.db_utils import generate_prefixed_id, get_user, initials, run_query
+from common.db_utils import get_user, initials, invalidate_user_cache, run_query
 from common.http import failure, success
-from access.routes import delete_enabled_for_user
+from users import repository as users_repo
 
 teams_bp = Blueprint("teams", __name__)
 
 
 def _known_departments():
-    rows = run_query(
-        """
-        SELECT DISTINCT department
-        FROM users
-        WHERE department IS NOT NULL AND TRIM(department) <> ''
-        ORDER BY department
-        """,
-        fetch_all=True,
-    ) or []
-    dynamic_departments = [
-        (r.get("department") or "").strip()
-        for r in rows
-        if (r.get("department") or "").strip()
-    ]
-
-    ordered = []
-    seen = set()
-    for dept in USER_DEPARTMENTS + dynamic_departments:
-        if not dept or dept in seen:
-            continue
-        ordered.append(dept)
-        seen.add(dept)
-    return ordered
+    """Departments in display order, from the departments table."""
+    return users_repo.list_department_names()
 
 
 def _serialize(row):
@@ -89,7 +60,7 @@ def teams(current_user_id):
     # Build the WHERE clause
     query = """
         SELECT user_id, name, department, role, level, avatar
-        FROM users
+        FROM user_details
         WHERE status = 'Active'
     """
     params = []
@@ -109,8 +80,6 @@ def teams(current_user_id):
         department_order = [restricted_department]
     else:
         department_order = _known_departments()
-        if not department_order:
-            department_order = DEPARTMENTS
 
     departments = []
     for dept in department_order:
@@ -139,29 +108,30 @@ def add_member(current_user_id):
 
     if not all([name, email, department]):
         return failure("name, email and department are required.", 400)
-    if not role:
-        return failure("Invalid role.", 400)
     if level and level not in ARTIST_LEVELS:
         return failure("Invalid level.", 400)
-
-    existing = run_query(
-        "SELECT user_id FROM users WHERE LOWER(email) = %s", (email,), fetch_one=True
-    )
-    if existing:
+    role_row = users_repo.find_role(role)
+    if not role_row:
+        return failure("Invalid role.", 400)
+    if role_row["role_name"] == "Admin" and user["role"] != "Admin":
+        return failure("Only an Admin can create Admin users.", 403)
+    dept_row = users_repo.find_department(department)
+    if not dept_row:
+        return failure("Invalid department.", 400)
+    if users_repo.email_in_use(email):
         return failure("Email is already registered.", 409)
 
-    user_id = generate_prefixed_id("users", "user_id", "USR", 100)
-    avatar = initials(name)
-    password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-
-    run_query(
-        """
-        INSERT INTO users (user_id, name, email, department, password_hash, role, level, status, avatar)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, 'Active', %s)
-        """,
-        (user_id, name, email, department, password_hash, role, level, avatar),
+    user_id = users_repo.create_user(
+        name=name,
+        email=email,
+        password=password,
+        role_id=role_row["role_id"],
+        department_id=dept_row["department_id"],
+        level=level,
     )
-    run_query("INSERT INTO user_settings (user_id) VALUES (%s)", (user_id,))
+    avatar = initials(name)
+    role = role_row["role_name"]
+    department = dept_row["department_name"]
     write_activity_log(
         current_user_id,
         "Teams",
@@ -210,6 +180,7 @@ def remove_member(current_user_id, user_id):
         (user_id,),
     )
     run_query("DELETE FROM users WHERE user_id = %s", (user_id,))
+    invalidate_user_cache(user_id)
     write_activity_log(
         current_user_id,
         "Teams",
@@ -242,10 +213,17 @@ def update_member(current_user_id, user_id):
 
     if not name or not department or not role:
         return failure("name, department and role are required.", 400)
-    if department not in USER_DEPARTMENTS:
+    # Validated against the master tables, so departments / roles added at
+    # runtime are accepted (the old check used a hard-coded list).
+    dept_row = users_repo.find_department(department)
+    if not dept_row:
         return failure("Invalid department.", 400)
-    if role not in USER_ROLES:
+    role_row = users_repo.find_role(role)
+    if not role_row:
         return failure("Invalid role.", 400)
+    role = role_row["role_name"]
+    if (role == "Admin" or member.get("role") == "Admin") and actor["role"] != "Admin":
+        return failure("Only an Admin can edit Admin users or grant the Admin role.", 403)
     if level and level not in ARTIST_LEVELS:
         return failure("Invalid level.", 400)
     if role != "Artist":
@@ -255,11 +233,13 @@ def update_member(current_user_id, user_id):
     run_query(
         """
         UPDATE users
-        SET name = %s, department = %s, role = %s, level = %s, avatar = %s
+        SET name = %s, department_id = %s, role_id = %s, level = %s, avatar = %s
         WHERE user_id = %s
         """,
-        (name, department, role, level, avatar, user_id),
+        (name, dept_row["department_id"], role_row["role_id"], level, avatar, user_id),
     )
+    invalidate_user_cache(user_id)
+    department = dept_row["department_name"]
 
     write_activity_log(
         current_user_id,

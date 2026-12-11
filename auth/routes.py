@@ -10,36 +10,44 @@ from common.constants import (
     ARTIST_LEVELS,
     ARTIST_STATUSES,
     BROAD_ACCESS_ROLES,
-    DEPARTMENTS,
     SHOT_STATUSES,
     SUPERVISOR_STATUSES,
-    USER_DEPARTMENTS,
-    USER_ROLES,
 )
-from common.db_utils import generate_prefixed_id, get_user, initials, run_query
+from common.db_utils import get_user, initials, run_query
 from common.http import failure, success
 from common.options_store import (
     ARTIST_LEVEL_CATEGORY,
     ARTIST_STATUS_CATEGORY,
     BROAD_ACCESS_ROLE_CATEGORY,
-    DEPARTMENT_CATEGORY,
-    PIPELINE_DEPARTMENT_CATEGORY,
-    ROLE_CATEGORY,
     SHOT_STATUS_CATEGORY,
     SUPERVISOR_STATUS_CATEGORY,
     list_options,
     seed_options,
-    upsert_option,
 )
-from database.connection import get_db_cursor
+from users import repository as users_repo
 
 auth_bp = Blueprint("auth", __name__)
 
 
+def _can_manage_users(user):
+    """Broad-access roles, or anyone the Access Provider grants the
+    User Management menu."""
+    from access.routes import USER_MANAGEMENT_ROUTE, menu_granted_for_user
+
+    return bool(user) and (
+        user["role"] in BROAD_ACCESS_ROLES
+        or menu_granted_for_user(user, USER_MANAGEMENT_ROUTE)
+    )
+
+
+def _bust_options_cache():
+    from common.cache_instance import cache
+
+    cache.delete("app_options")
+
+
 def _distinct_values(table_name, column_name):
     allowed = {
-        ("users", "role"),
-        ("users", "department"),
         ("users", "level"),
         ("shots", "department"),
         ("shots", "status"),
@@ -99,23 +107,15 @@ def options():
         if cached is not None:
             return cached
 
-    seed_options(ROLE_CATEGORY, USER_ROLES)
-    seed_options(DEPARTMENT_CATEGORY, USER_DEPARTMENTS)
-    seed_options(PIPELINE_DEPARTMENT_CATEGORY, DEPARTMENTS)
     seed_options(ARTIST_LEVEL_CATEGORY, ARTIST_LEVELS)
     seed_options(SHOT_STATUS_CATEGORY, SHOT_STATUSES)
     seed_options(SUPERVISOR_STATUS_CATEGORY, SUPERVISOR_STATUSES)
     seed_options(ARTIST_STATUS_CATEGORY, ARTIST_STATUSES)
     seed_options(BROAD_ACCESS_ROLE_CATEGORY, BROAD_ACCESS_ROLES)
 
-    roles = _merge_ordered(
-        USER_ROLES,
-        list_options(ROLE_CATEGORY) + _distinct_values("users", "role"),
-    )
-    departments = _merge_ordered(
-        USER_DEPARTMENTS,
-        list_options(DEPARTMENT_CATEGORY) + _distinct_values("users", "department"),
-    )
+    # Roles and departments come from their own master tables.
+    roles = users_repo.list_role_names()
+    departments = users_repo.list_department_names()
     # shots.department may hold a comma-separated list (multi-department
     # shots) — split it so every department appears as its own option.
     raw_pipeline_values = _distinct_values("shots", "department")
@@ -126,8 +126,8 @@ def options():
             if part:
                 split_pipeline_values.append(part)
     pipeline_departments = _merge_ordered(
-        DEPARTMENTS,
-        list_options(PIPELINE_DEPARTMENT_CATEGORY) + split_pipeline_values,
+        users_repo.list_department_names(pipeline_only=True),
+        split_pipeline_values,
     )
     artist_levels = _merge_ordered(
         ARTIST_LEVELS,
@@ -171,80 +171,61 @@ def options():
 @auth_bp.route("/departments", methods=["POST"])
 @token_required
 def add_department(current_user_id):
-    """Create a new department in both the user and pipeline lists.
+    """Create a department in the ``departments`` table.
 
-    Restricted to broad-access roles (Admin / Production / Management).
-    The department is added to the ``department`` (registration) and
-    ``pipelineDepartment`` (shot workflow) option categories so it shows up
-    everywhere.  The cached ``/auth/options`` response is busted so the new
-    department is picked up immediately.
+    Allowed for broad-access roles and anyone granted the User Management
+    menu. ``isPipeline`` (default true, matching the old behaviour) also makes
+    it a shot-workflow department so it appears in every import section.
     """
     user = get_user(current_user_id)
-    if not user or user["role"] not in BROAD_ACCESS_ROLES:
+    if not _can_manage_users(user):
         return failure("You are not allowed to add departments.", 403)
 
     data = request.get_json(silent=True) or {}
     department = (data.get("department") or data.get("name") or "").strip()
     if not department:
         return failure("department is required.", 400)
+    if len(department) > 50:
+        return failure("Department name must be 50 characters or fewer.", 400)
 
-    upsert_option(DEPARTMENT_CATEGORY, department)
-    upsert_option(PIPELINE_DEPARTMENT_CATEGORY, department)
-
-    # Bust the /auth/options cache so all screens see the new department
-    # without waiting out the 5-minute TTL.
-    from common.cache_instance import cache
-
-    cache.delete("app_options")
-    write_activity_log(
-        current_user_id,
-        "Auth",
-        "CREATE",
-        "Department",
-        department,
-        {},
+    row = users_repo.ensure_department(
+        department, is_pipeline=data.get("isPipeline", True) is not False
     )
-
-    return success({"department": department}, 201)
+    _bust_options_cache()
+    write_activity_log(
+        current_user_id, "User Management", "CREATE", "Department", department, {}
+    )
+    return success(
+        {
+            "department": row["department_name"],
+            "departmentId": row["department_id"],
+            "isPipeline": bool(row["is_pipeline"]),
+        },
+        201,
+    )
 
 
 @auth_bp.route("/roles", methods=["POST"])
 @token_required
 def add_role(current_user_id):
-    """Create a new role in the registration / access options.
-
-    Restricted to broad-access roles (Admin / Production / Management).
-    The role is added to the ``role`` option category so it shows up in the
-    registration dropdown and the Access Provider matrix.  The cached
-    ``/auth/options`` response is busted so the new role is picked up
-    immediately.
-    """
+    """Create a role in the ``roles`` table. It then appears in the
+    User Management form and as a column in the Access Provider matrix (with
+    every menu until an Admin narrows it down)."""
     user = get_user(current_user_id)
-    if not user or user["role"] not in BROAD_ACCESS_ROLES:
+    if not _can_manage_users(user):
         return failure("You are not allowed to add roles.", 403)
 
     data = request.get_json(silent=True) or {}
     role = (data.get("role") or data.get("name") or "").strip()
     if not role:
         return failure("role is required.", 400)
+    if len(role) > 50:
+        return failure("Role name must be 50 characters or fewer.", 400)
 
-    upsert_option(ROLE_CATEGORY, role)
-
-    # Bust the /auth/options cache so all screens see the new role without
-    # waiting out the 5-minute TTL.
-    from common.cache_instance import cache
-
-    cache.delete("app_options")
-    write_activity_log(
-        current_user_id,
-        "Auth",
-        "CREATE",
-        "Role",
-        role,
-        {},
-    )
-
-    return success({"role": role}, 201)
+    row = users_repo.ensure_role(role)
+    _bust_options_cache()
+    write_activity_log(current_user_id, "User Management", "CREATE", "Role", role, {})
+    return success({"role": row["role_name"], "roleId": row["role_id"]}, 201)
 
 
 @auth_bp.route("/login", methods=["POST"])
@@ -257,7 +238,7 @@ def login():
         return failure("Email and password are required", 400)
 
     user = run_query(
-        "SELECT * FROM users WHERE LOWER(email) = %s", (email,), fetch_one=True
+        "SELECT * FROM user_details WHERE LOWER(email) = %s", (email,), fetch_one=True
     )
     if not user:
         return failure("Invalid email address. User not found.", 401)
@@ -277,90 +258,12 @@ def login():
         user["user_id"],
         {"email": email, "role": user["role"]},
     )
-    user_response = {
-        "userId": user["user_id"],
-        "name": user["name"],
-        "email": user["email"],
-        "department": user["department"],
-        "role": user["role"],
-        "status": user["status"],
-        "avatar": user["avatar"],
-        "level": user.get("level"),
-        "phone": user.get("phone"),
-        "employeeId": user.get("employee_id_ext"),
-    }
-    return success({"token": token, "user": user_response})
+    return success({"token": token, "user": users_repo.serialize_user(user)})
 
 
-@auth_bp.route("/register", methods=["POST"])
-def register():
-    data = request.get_json(silent=True) or {}
-    full_name = data.get("fullName", "").strip()
-    email = data.get("email", "").strip().lower()
-    phone = data.get("phone", "").strip()
-    employee_id = data.get("employeeId", "").strip()
-    department = data.get("department", "").strip()
-    role = data.get("role", "Employee").strip() or "Employee"
-    password = data.get("password", "")
-
-    if not all([full_name, email, password, department]):
-        return failure("Full name, email, password, and department are required.", 400)
-
-    upsert_option(ROLE_CATEGORY, role)
-    upsert_option(DEPARTMENT_CATEGORY, department)
-    # Register runs pre-login (no token), so the add-department endpoint may
-    # not be callable here.  Persist the chosen department as a pipeline
-    # department too so it appears in all import sections.
-    upsert_option(PIPELINE_DEPARTMENT_CATEGORY, department)
-    from common.cache_instance import cache
-    cache.delete("app_options")
-
-    existing = run_query(
-        "SELECT user_id FROM users WHERE LOWER(email) = %s", (email,), fetch_one=True
-    )
-    if existing:
-        return failure("Email is already registered.", 409)
-
-    user_id = generate_prefixed_id("users", "user_id", "USR", 100)
-    avatar = initials(full_name)
-    password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-
-    run_query(
-        """
-        INSERT INTO users (user_id, name, email, department, password_hash, role, status, avatar, phone, employee_id_ext)
-        VALUES (%s, %s, %s, %s, %s, %s, 'Active', %s, %s, %s)
-        """,
-        (user_id, full_name, email, department, password_hash, role, avatar, phone, employee_id),
-    )
-    run_query("INSERT INTO user_settings (user_id) VALUES (%s)", (user_id,))
-    write_activity_log(
-        user_id,
-        "Auth",
-        "CREATE",
-        "User",
-        user_id,
-        {"name": full_name, "email": email, "department": department, "role": role},
-    )
-
-    token = _sign_token(user_id, role)
-    return success(
-        {
-            "token": token,
-            "user": {
-                "userId": user_id,
-                "name": full_name,
-                "email": email,
-                "department": department,
-                "role": role,
-                "status": "Active",
-                "avatar": avatar,
-                "level": None,
-                "phone": phone,
-                "employeeId": employee_id,
-            },
-        },
-        201,
-    )
+# Public self-registration (POST /register) was removed: accounts are created
+# only from User Management (POST /api/users), which the Access Provider
+# controls. Anyone could previously create an account with any role.
 
 
 @auth_bp.route("/logout", methods=["POST"])
@@ -375,39 +278,12 @@ def me(current_user_id):
     user = get_user(current_user_id)
     if not user:
         return failure("User not found", 404)
-
-    return success(
-        {
-            "user": {
-                "userId": user["user_id"],
-                "name": user["name"],
-                "email": user["email"],
-                "department": user["department"],
-                "role": user["role"],
-                "status": user["status"],
-                "avatar": user["avatar"],
-                "level": user.get("level"),
-                "phone": user.get("phone"),
-                "employeeId": user.get("employee_id_ext"),
-            }
-        }
-    )
+    return success({"user": users_repo.serialize_user(user)})
 
 
 def _serialize_user(user: dict) -> dict:
     """Full user payload shared by /me and /profile endpoints."""
-    return {
-        "userId": user["user_id"],
-        "name": user["name"],
-        "email": user["email"],
-        "department": user["department"],
-        "role": user["role"],
-        "status": user["status"],
-        "avatar": user["avatar"],
-        "level": user.get("level"),
-        "phone": user.get("phone"),
-        "employeeId": user.get("employee_id_ext"),
-    }
+    return users_repo.serialize_user(user)
 
 
 def _serialize_teammate(row: dict) -> dict:
@@ -440,7 +316,7 @@ def profile(current_user_id):
     seniors = run_query(
         """
         SELECT user_id, name, department, role, level, avatar
-        FROM users
+        FROM user_details
         WHERE status = 'Active'
           AND level = 'Senior'
           AND department = %s
@@ -454,7 +330,7 @@ def profile(current_user_id):
     manager = run_query(
         """
         SELECT user_id, name, department, role, level, avatar
-        FROM users
+        FROM user_details
         WHERE status = 'Active'
           AND department = %s
           AND role IN ('Supervisor', 'Team Lead')

@@ -31,6 +31,7 @@ from common.http import failure, success
 from common.options_store import effective_pipeline_departments
 from common.serializers import SHOT_SELECT, shot_to_json
 from database.connection import get_db
+from users import repository as users_repo
 
 projects_bp = Blueprint("projects", __name__)
 
@@ -136,13 +137,20 @@ def _create_import_user(cursor, name, department):
         secrets.token_urlsafe(24).encode("utf-8"), bcrypt.gensalt()
     ).decode("utf-8")
     avatar = "".join(part[0].upper() for part in name.split() if part)[:2] or "A"
+    # A shot may span several departments ("ROTO,PAINT"); the placeholder
+    # artist belongs to the first one.
+    primary_department = (department or "").split(",")[0].strip()
+    department_id = users_repo.ensure_department_id_with_cursor(
+        cursor, primary_department, is_pipeline=True
+    )
+    role_id = users_repo.role_id_with_cursor(cursor, "Artist")
     cursor.execute(
         """
         INSERT INTO users
-            (user_id, name, email, department, password_hash, role, status, avatar)
-        VALUES (%s, %s, %s, %s, %s, 'Artist', 'Active', %s)
+            (user_id, name, email, role_id, department_id, password_hash, status, avatar)
+        VALUES (%s, %s, %s, %s, %s, %s, 'Active', %s)
         """,
-        (user_id, name, email, department, password_hash, avatar),
+        (user_id, name, email, role_id, department_id, password_hash, avatar),
     )
     try:
         cursor.execute("INSERT INTO user_settings (user_id) VALUES (%s)", (user_id,))
@@ -245,7 +253,7 @@ def _resolve_artist_id(cursor, artist_id, artist_name, department, cache):
     first = normalized.split(" ", 1)[0].lower()
     if first and first != normalized.lower():
         cursor.execute(
-            "SELECT user_id FROM users "
+            "SELECT user_id FROM user_details "
             "WHERE LOWER(TRIM(SUBSTRING_INDEX(name, ' ', 1))) = %s "
             "AND department = %s LIMIT 2",
             (first, department),
@@ -609,7 +617,7 @@ def update_shot(current_user_id, shot_id):
             sets.append("artist_id = NULL")
         else:
             artist = run_query(
-                "SELECT user_id FROM users WHERE LOWER(TRIM(name)) = %s "
+                "SELECT user_id FROM user_details WHERE LOWER(TRIM(name)) = %s "
                 "ORDER BY (department = %s) DESC, user_id LIMIT 1",
                 (artist_name.lower(), existing["department"]),
                 fetch_one=True,

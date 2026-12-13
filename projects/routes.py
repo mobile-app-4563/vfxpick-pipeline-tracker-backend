@@ -19,7 +19,14 @@ from access.routes import (
     import_enabled_for_user,
     menu_granted_for_user,
 )
+from collab.presence import hub, safe_broadcast_row, safe_broadcast_rows_changed
 from common.audit import write_activity_log
+from common.cell_history import (
+    GRID_PROJECTS,
+    diff_values,
+    new_batch_id,
+    record_cell_changes,
+)
 from common.constants import (
     ARTIST_STATUSES,
     BROAD_ACCESS_ROLES,
@@ -535,7 +542,118 @@ def create_shot(current_user_id):
         ),
     )
     row = run_query(SHOT_SELECT + " WHERE s.shot_id = %s", (shot_id,), fetch_one=True)
+    safe_broadcast_rows_changed(GRID_PROJECTS, user)
     return success({"shot": shot_to_json(row)}, 201)
+
+
+# Shot API key -> the Projects grid column that shows it. Presence locks and
+# the cell history use the grid's column keys, so both sides agree on "which
+# cell". Keys not listed are identical on both sides.
+_API_TO_GRID_FIELD = {
+    "shotCode": "shotId",
+    "frameIn": "startFrame",
+    "frameOut": "endFrame",
+    "clientId": "clientName",
+    "showId": "showName",
+}
+# shot_to_json key -> grid column key (for history diffs).
+_JSON_TO_GRID_FIELD = {
+    "shotCode": "shotId",
+    "frameIn": "startFrame",
+    "frameOut": "endFrame",
+}
+# API key -> shot_to_json key whose value it changes.
+_API_TO_JSON_FIELD = {"clientId": "clientName", "showId": "showName"}
+
+_SHOT_INT_FIELDS = {"frameIn": "Start Frame", "frameOut": "End Frame", "totalFrames": "Total Frames"}
+_SHOT_DECIMAL_FIELDS = {
+    "dailyWip": "Daily WIP %",
+    "mandays": "Mandays",
+    "consumedMandays": "Consumed Mandays",
+    "savedMandays": "Saved Mandays",
+    "supervisorBid": "Supervisor Bid",
+    "clientBid": "Client Bid",
+}
+_SHOT_DATE_LABELS = {
+    "clientEta": "Client ETA",
+    "dueDate": "Due Date",
+    "allocationDate": "Allocation Date",
+    "allocationEta": "Allocation ETA",
+    "startingDate": "Starting Date",
+    "completeDate": "Complete Date",
+    "artistEta": "Artist ETA",
+    "allocatedDate": "Allocated Date",
+}
+
+
+def _validate_shot_updates(data):
+    """Validate/normalise numeric and date fields in an update body in place.
+
+    Returns an error message for the first invalid value, or None. Blank
+    numbers become 0 (the columns are NOT NULL); blank dates become NULL.
+    """
+    for key, label in _SHOT_INT_FIELDS.items():
+        if key not in data:
+            continue
+        raw = data[key]
+        text = "" if raw is None else str(raw).strip().replace(",", "")
+        if text in ("", "-", "—"):
+            data[key] = 0
+            continue
+        try:
+            number = float(text)
+        except ValueError:
+            return f"{label}: '{raw}' is not a whole number."
+        if number != int(number) or number < 0:
+            return f"{label}: '{raw}' must be a whole number, zero or more."
+        data[key] = int(number)
+    for key, label in _SHOT_DECIMAL_FIELDS.items():
+        if key not in data:
+            continue
+        raw = data[key]
+        text = "" if raw is None else str(raw).strip().replace(",", "")
+        if text in ("", "-", "—"):
+            data[key] = 0
+            continue
+        try:
+            number = float(text)
+        except ValueError:
+            return f"{label}: '{raw}' is not a number."
+        if number != number or number < 0:
+            return f"{label}: '{raw}' must be zero or more."
+        data[key] = round(number, 2)
+    for key, label in _SHOT_DATE_LABELS.items():
+        if key not in data:
+            continue
+        raw = data[key]
+        if raw is None or str(raw).strip() in ("", "-", "—"):
+            data[key] = None
+            continue
+        if to_sql_date(raw) is None:
+            return f"{label}: '{raw}' is not a valid date."
+    return None
+
+
+def _locked_field(shot_id, data, user_id):
+    """(grid field, editor name) of a cell in [data] that another user is
+    editing right now, or None."""
+    for api_key in data:
+        grid_field = _API_TO_GRID_FIELD.get(api_key, api_key)
+        editor = hub.blocked_by_other(GRID_PROJECTS, shot_id, grid_field, user_id)
+        if editor:
+            return grid_field, editor
+    return None
+
+
+def _record_shot_history(shot_id, old_json, new_json, api_keys, user, source, batch_id):
+    json_keys = {_API_TO_JSON_FIELD.get(k, k) for k in api_keys}
+    if "frameIn" in json_keys or "frameOut" in json_keys:
+        json_keys.add("totalFrames")
+    changes = [
+        (_JSON_TO_GRID_FIELD.get(field, field), old, new)
+        for field, old, new in diff_values(old_json, new_json, sorted(json_keys))
+    ]
+    record_cell_changes(GRID_PROJECTS, shot_id, changes, user, batch_id=batch_id, source=source)
 
 
 @projects_bp.route("/shots/<shot_id>", methods=["PUT"])
@@ -549,6 +667,17 @@ def update_shot(current_user_id, shot_id):
         return failure("You are not allowed to modify this department.", 403)
 
     data = request.get_json(silent=True) or {}
+    # Grid metadata (not shot fields): how the edit was made, for history.
+    history_source = data.pop("_source", None)
+    history_batch = data.pop("_batchId", None) or new_batch_id()
+    validation_error = _validate_shot_updates(data)
+    if validation_error:
+        return failure(validation_error, 400)
+    locked = _locked_field(shot_id, data, current_user_id)
+    if locked:
+        return failure(f"{locked[1]} is editing this cell ({locked[0]}).", 409)
+    old_row = run_query(SHOT_SELECT + " WHERE s.shot_id = %s", (shot_id,), fetch_one=True)
+    old_json = shot_to_json(old_row) if old_row else {}
     # Inline grid edits commit the shot code; never allow it to be blanked.
     if "shotCode" in data:
         shot_code = (data.get("shotCode") or "").strip()
@@ -655,6 +784,54 @@ def update_shot(current_user_id, shot_id):
         sets.append("show_id = %s")
         params.append(target_show["show_id"])
 
+    # Client reassignment (inline Client column commits a clientId). A shot's
+    # client comes from its show, so the shot moves to the show of the same
+    # name under the new client; that show is created if the client lacks it.
+    if "clientId" in data and "showId" not in data:
+        new_client_id = (data.get("clientId") or "").strip()
+        if not new_client_id:
+            return failure("Client cannot be empty.", 400)
+        target_client = run_query(
+            "SELECT client_id FROM clients WHERE client_id = %s",
+            (new_client_id,),
+            fetch_one=True,
+        )
+        if not target_client:
+            return failure("Client not found.", 404)
+        current_show = run_query(
+            "SELECT sh.show_name FROM shots s JOIN shows sh ON sh.show_id = s.show_id "
+            "WHERE s.shot_id = %s",
+            (shot_id,),
+            fetch_one=True,
+        )
+        show_name = (current_show or {}).get("show_name") or ""
+        if not show_name:
+            return failure("This shot has no show to move under the new client.", 400)
+        target_show = run_query(
+            "SELECT show_id FROM shows WHERE client_id = %s AND show_name = %s "
+            "ORDER BY show_id LIMIT 1",
+            (new_client_id, show_name),
+            fetch_one=True,
+        )
+        if target_show:
+            target_show_id = target_show["show_id"]
+        else:
+            target_show_id = generate_prefixed_id("shows", "show_id", "SHW", 0)
+            run_query(
+                "INSERT INTO shows (show_id, client_id, show_name) VALUES (%s, %s, %s)",
+                (target_show_id, new_client_id, show_name),
+            )
+            write_activity_log(
+                current_user_id,
+                "Projects",
+                "CREATE",
+                "Show",
+                target_show_id,
+                {"clientId": new_client_id, "showName": show_name},
+            )
+        sets.append("show_id = %s")
+        params.append(target_show_id)
+
     if not sets:
         return failure("No fields to update.", 400)
 
@@ -669,7 +846,12 @@ def update_shot(current_user_id, shot_id):
         {"fields": list(data.keys()), "values": data},
     )
     row = run_query(SHOT_SELECT + " WHERE s.shot_id = %s", (shot_id,), fetch_one=True)
-    return success({"shot": shot_to_json(row)})
+    new_json = shot_to_json(row)
+    _record_shot_history(
+        shot_id, old_json, new_json, data.keys(), user, history_source, history_batch
+    )
+    safe_broadcast_row(GRID_PROJECTS, shot_id, new_json, user)
+    return success({"shot": new_json})
 
 
 @projects_bp.route("/shots/<shot_id>/status", methods=["PATCH"])
@@ -685,11 +867,25 @@ def update_shot_status(current_user_id, shot_id):
     status = data.get("status")
     if status not in SHOT_STATUSES:
         return failure("Invalid status.", 400)
+    user = get_user(current_user_id)
+    editor = hub.blocked_by_other(GRID_PROJECTS, shot_id, "status", current_user_id)
+    if editor:
+        return failure(f"{editor} is editing this cell (status).", 409)
 
     previous_status = run_query(
         "SELECT status FROM shots WHERE shot_id = %s", (shot_id,), fetch_one=True
     )
     run_query("UPDATE shots SET status = %s WHERE shot_id = %s", (status, shot_id))
+    old_status = previous_status.get("status") if previous_status else None
+    if old_status != status:
+        record_cell_changes(
+            GRID_PROJECTS,
+            shot_id,
+            [("status", old_status, status)],
+            user,
+            batch_id=data.get("_batchId") or new_batch_id(),
+            source=data.get("_source") or "status",
+        )
     write_activity_log(
         current_user_id,
         "Projects",
@@ -699,7 +895,9 @@ def update_shot_status(current_user_id, shot_id):
         {"oldStatus": previous_status.get("status") if previous_status else None, "newStatus": status},
     )
     row = run_query(SHOT_SELECT + " WHERE s.shot_id = %s", (shot_id,), fetch_one=True)
-    return success({"shot": shot_to_json(row)})
+    new_json = shot_to_json(row)
+    safe_broadcast_row(GRID_PROJECTS, shot_id, new_json, user)
+    return success({"shot": new_json})
 
 
 @projects_bp.route("/shots/<shot_id>", methods=["DELETE"])
@@ -725,6 +923,7 @@ def delete_shot(current_user_id, shot_id):
         shot_id,
         {"department": existing["department"]},
     )
+    safe_broadcast_rows_changed(GRID_PROJECTS, user)
     return success({"message": "Shot deleted", "shotId": shot_id})
 
 
@@ -782,6 +981,7 @@ def bulk_delete_shots(current_user_id):
             ",".join(shot_ids[:50]),
             {"requested": len(shot_ids), "deleted": deleted, "skipped": skipped},
         )
+        safe_broadcast_rows_changed(GRID_PROJECTS, get_user(current_user_id))
 
     return success({
         "message": f"Deleted {deleted} shot(s), skipped {skipped}.",
@@ -983,6 +1183,7 @@ def bulk_upsert_shots(current_user_id):
             f"{created} created / {updated} updated",
             {"created": created, "updated": updated, "errors": len(errors)},
         )
+        safe_broadcast_rows_changed(GRID_PROJECTS, get_user(current_user_id))
 
     return success({"created": created, "updated": updated, "errors": errors, "notes": notes})
 

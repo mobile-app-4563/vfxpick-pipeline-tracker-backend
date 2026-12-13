@@ -119,6 +119,7 @@ def create_app() -> Flask:
     from feedback.routes import feedback_bp
     from production.routes import production_bp
     from users.routes import users_bp
+    from collab.routes import collab_bp, init_presence_socket
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(users_bp, url_prefix="/api/users")
@@ -138,6 +139,9 @@ def create_app() -> Flask:
     app.register_blueprint(inventory_bp, url_prefix="/api/inventory")
     app.register_blueprint(feedback_bp, url_prefix="/api/feedback")
     app.register_blueprint(production_bp, url_prefix="/api/production")
+    # Spreadsheet-grid collaboration: change history + live presence socket.
+    app.register_blueprint(collab_bp, url_prefix="/api/collab")
+    init_presence_socket(app)
 
     # Health Check Endpoint
     @app.route("/")

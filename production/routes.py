@@ -16,7 +16,14 @@ from access.routes import (
     menu_granted_for_user,
 )
 from common.constants import BROAD_ACCESS_ROLES
+from collab.presence import hub, safe_broadcast_row, safe_broadcast_rows_changed
 from common.audit import write_activity_log
+from common.cell_history import (
+    GRID_PRODUCTION,
+    diff_values,
+    new_batch_id,
+    record_cell_changes,
+)
 from common.db_utils import (
     generate_prefixed_id,
     get_user,
@@ -39,8 +46,11 @@ GRID_FIELDS = {
     "month": "month",
     "shotsReceivedDate": "shots_received_date",
     "clientForRef": "client_for_ref",
+    "client": "client_name",
+    "show": "show_name",
     "wipEta": "wip_eta",
     "eta": "eta",
+    "shotCode": "shot_code",
     "frames": "frames",
     "tasks": "tasks",
     "reviewNotes": "review_notes",
@@ -235,13 +245,59 @@ def production_grid_pickouts(current_user_id):
         return failure(f"Failed to fetch production pickouts: {e}", 500)
 
 
+_GRID_INT_FIELDS = {"frames"}
+_GRID_DECIMAL_FIELDS = {"shotMandays", "approvedClientMd", "flMandays"}
+
+
+def _validate_grid_value(client_key, db_column, value):
+    """Validate one edited cell. Returns (ok, sql_value, error_message).
+
+    Frames must be a whole number, man-days a non-negative decimal and date
+    columns a recognisable date. Blank always clears the cell (NULL). Before
+    this check an invalid date was silently stored as NULL, wiping the cell.
+    """
+    if value is None or (isinstance(value, str) and value.strip() in ("", "-", "—")):
+        if client_key == "shotCode":
+            return False, None, "Shot ID cannot be empty"
+        return True, None, None
+    if db_column in _DATE_COLUMNS:
+        iso = to_sql_date(value)
+        if iso is None:
+            return False, None, f"'{value}' is not a valid date"
+        return True, iso, None
+    if client_key in _GRID_INT_FIELDS or client_key in _GRID_DECIMAL_FIELDS:
+        text = str(value).strip().replace(",", "")
+        try:
+            number = float(text)
+        except ValueError:
+            kind = "a whole number" if client_key in _GRID_INT_FIELDS else "a number"
+            return False, None, f"'{value}' is not {kind}"
+        if number != number or number in (float("inf"), float("-inf")):
+            return False, None, f"'{value}' is not a number"
+        if number < 0:
+            return False, None, "must be zero or more"
+        if client_key in _GRID_INT_FIELDS:
+            if number != int(number):
+                return False, None, f"'{value}' is not a whole number"
+            return True, int(number), None
+        return True, round(number, 2), None
+    return True, str(value).strip(), None
+
+
 @production_bp.route("/grid/sync", methods=["POST"])
 @token_required
 def sync_production_grid(current_user_id):
     """Bulk-update edited grid cells on the production_grid table.
 
-    Body: {"rows": [{"shotId": "...", "updates": {"coordinator": "...", ...}}]}
-    Only keys present in GRID_FIELDS are applied.
+    Body: {"rows": [{"shotId": "...", "updates": {"coordinator": "...", ...}}],
+           "source": "paste" | "fill" | "edit" | ... (optional, for history),
+           "batchId": "..." (optional)}
+    Only keys present in GRID_FIELDS are applied. Each cell is validated on
+    its own: an invalid cell is reported in ``cellErrors`` and skipped while
+    the row's other cells are still saved. A cell another user is editing
+    right now (live presence lock) is refused the same way. Every saved cell
+    is written to the cell change history, and other open grids receive the
+    updated row over the presence socket.
     """
     user = get_user(current_user_id)
     if not _can_edit_concern(user):
@@ -251,9 +307,12 @@ def sync_production_grid(current_user_id):
     rows = data.get("rows", [])
     if not rows:
         return failure("rows are required", 400)
+    source = data.get("source")
+    batch_id = data.get("batchId") or new_batch_id()
 
     updated_count = 0
     errors = []
+    cell_errors = []
 
     for idx, entry in enumerate(rows):
         try:
@@ -263,22 +322,48 @@ def sync_production_grid(current_user_id):
                 errors.append({"row": idx, "error": "shotId and updates are required"})
                 continue
 
+            old_row = run_query(
+                "SELECT * FROM production_grid WHERE grid_id = %s",
+                (grid_id,),
+                fetch_one=True,
+            )
+            if not old_row:
+                errors.append({"row": idx, "shotId": grid_id, "error": "Row not found"})
+                continue
+
             sets = []
             params = []
+            saved_fields = []
             for client_key, db_column in GRID_FIELDS.items():
-                if client_key in updates:
-                    value = updates[client_key]
-                    # Normalise empty strings to NULL and validate dates so
-                    # garbage text can never become MySQL 0000-00-00.
-                    if db_column in _DATE_COLUMNS:
-                        value = to_sql_date(value)
-                    elif value in ("", None):
-                        value = None
-                    sets.append(f"{db_column} = %s")
-                    params.append(value)
+                if client_key not in updates:
+                    continue
+                editor = hub.blocked_by_other(
+                    GRID_PRODUCTION, grid_id, client_key, current_user_id
+                )
+                if editor:
+                    cell_errors.append(
+                        {
+                            "shotId": grid_id,
+                            "field": client_key,
+                            "error": f"{editor} is editing this cell",
+                        }
+                    )
+                    continue
+                ok, value, message = _validate_grid_value(
+                    client_key, db_column, updates[client_key]
+                )
+                if not ok:
+                    cell_errors.append(
+                        {"shotId": grid_id, "field": client_key, "error": message}
+                    )
+                    continue
+                sets.append(f"{db_column} = %s")
+                params.append(value)
+                saved_fields.append(client_key)
 
             if not sets:
-                errors.append({"row": idx, "error": "no editable fields supplied"})
+                if not any(e["shotId"] == grid_id for e in cell_errors):
+                    errors.append({"row": idx, "error": "no editable fields supplied"})
                 continue
 
             sets.append("updated_at = CURRENT_TIMESTAMP")
@@ -288,14 +373,30 @@ def sync_production_grid(current_user_id):
                 f"UPDATE production_grid SET {', '.join(sets)} WHERE grid_id = %s",
                 params,
             )
+            new_row = run_query(
+                "SELECT * FROM production_grid WHERE grid_id = %s",
+                (grid_id,),
+                fetch_one=True,
+            )
+            old_json = _grid_to_json(old_row, None) or {}
+            new_json = _grid_to_json(new_row, None) or {}
+            record_cell_changes(
+                GRID_PRODUCTION,
+                grid_id,
+                diff_values(old_json, new_json, saved_fields),
+                user,
+                batch_id=batch_id,
+                source=source,
+            )
             write_activity_log(
                 current_user_id,
                 "Production Management",
                 "UPDATE",
                 "Production Grid",
                 grid_id,
-                {"fields": list(updates.keys()), "values": updates},
+                {"fields": saved_fields, "values": {k: updates[k] for k in saved_fields}},
             )
+            safe_broadcast_row(GRID_PRODUCTION, grid_id, new_json, user)
             updated_count += 1
         except Exception as e:
             errors.append({"row": idx, "error": str(e)})
@@ -304,7 +405,9 @@ def sync_production_grid(current_user_id):
         {
             "updated": updated_count,
             "errors": errors,
+            "cellErrors": cell_errors,
             "total": len(rows),
+            "batchId": batch_id,
         }
     )
 
@@ -537,6 +640,7 @@ def create_production_grid_row(current_user_id):
                 existing["grid_id"],
                 {"source": "manual create", "status": status},
             )
+            safe_broadcast_rows_changed(GRID_PRODUCTION, user)
             return success(
                 {
                     "shotId": existing["grid_id"],
@@ -566,6 +670,7 @@ def create_production_grid_row(current_user_id):
             grid_id,
             {"source": "manual create", "status": status},
         )
+        safe_broadcast_rows_changed(GRID_PRODUCTION, user)
         return success(
             {"shotId": grid_id, "message": "Row created successfully"},
             201,
@@ -689,6 +794,8 @@ def bulk_upsert_production_grid(current_user_id):
     finally:
         conn.close()
 
+    if created:
+        safe_broadcast_rows_changed(GRID_PRODUCTION, get_user(current_user_id))
     return success(
         {
             "created": created,
@@ -726,6 +833,7 @@ def delete_production_grid_row(current_user_id, grid_id):
             "Production Grid",
             grid_id,
         )
+        safe_broadcast_rows_changed(GRID_PRODUCTION, user)
         return success(
             {"message": "Grid row deleted successfully", "gridId": grid_id}
         )
@@ -785,6 +893,8 @@ def bulk_delete_production_grid(current_user_id):
     finally:
         conn.close()
 
+    if deleted:
+        safe_broadcast_rows_changed(GRID_PRODUCTION, user)
     return success(
         {
             "message": f"Deleted {deleted} row(s), skipped {skipped}.",

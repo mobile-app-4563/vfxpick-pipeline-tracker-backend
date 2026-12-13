@@ -10,12 +10,14 @@ import logging
 from database.connection import get_db
 
 from . import m015_identity_tables
+from . import m017_cell_change_history
 
 log = logging.getLogger(__name__)
 
 # Ordered list of (version, module). Append new migrations at the end.
 _MIGRATIONS = [
     (m015_identity_tables.VERSION, m015_identity_tables),
+    (m017_cell_change_history.VERSION, m017_cell_change_history),
 ]
 
 # Serialises concurrent starts (Flask's debug reloader runs two processes).

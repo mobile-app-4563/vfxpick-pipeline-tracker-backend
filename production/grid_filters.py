@@ -159,11 +159,17 @@ def repair_stored_month_day(value):
 
 
 def _date_forms(value):
-    """Text forms a date cell can be matched by: ISO and the "Aug-20" label."""
+    """Text forms a date cell can be matched by: ISO, the grid's
+    "13-Dec-2026" label and the older "Dec-13" label."""
     d = repair_stored_month_day(value)
     if d is None:
         return [value] if value else []
-    return [d.isoformat(), f"{_MONTH_ABBR[d.month - 1]}-{d.day:02d}"]
+    month = _MONTH_ABBR[d.month - 1]
+    return [
+        d.isoformat(),
+        f"{d.day:02d}-{month}-{d.year:04d}",
+        f"{month}-{d.day:02d}",
+    ]
 
 
 def _number_forms(value):

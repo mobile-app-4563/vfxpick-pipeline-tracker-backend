@@ -1,6 +1,6 @@
 """Single access point for users, roles and departments.
 
-Tables (see database/migrations/m015_identity_tables.py):
+Tables (see database/migration_015_identity_tables.sql):
     roles(role_id, role_name, ...)
     departments(department_id, department_name, is_pipeline, ...)
     users(user_id, ..., role_id, department_id)

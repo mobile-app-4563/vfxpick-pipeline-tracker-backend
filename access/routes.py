@@ -1,7 +1,7 @@
 """Access Provider: menu permissions per role and per department, plus the
 per-department delete / import switches.
 
-Storage (see database/migrations/m015_identity_tables.py):
+Storage (see database/migration_015_identity_tables.sql):
     menus                        every sidebar menu (route, label, order)
     role_menu_permissions        (role_id, menu_id)        allowed menus per role
     department_menu_permissions  (department_id, menu_id)  allowed menus per department

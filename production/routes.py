@@ -34,6 +34,7 @@ from common.db_utils import (
 from common.http import failure, success
 from database.connection import get_db
 from production import grid_filters
+from production import packages as pkg
 
 production_bp = Blueprint("production", __name__)
 
@@ -64,13 +65,24 @@ GRID_FIELDS = {
 }
 
 
-def _grid_to_json(row, sno):
-    """Convert a production_grid row into the 20-column grid payload."""
+def _grid_to_json(row, sno=None):
+    """Convert a production_grid row into the 20-column grid payload.
+
+    ``sNo`` is the row's position inside its package (``s_no``), never its
+    index in a page or a filtered result.
+    """
     if not row:
         return None
+    if sno is None:
+        sno = row.get("s_no")
+    package_id = row.get("package_id")
     return {
-        "sNo": sno,
+        "sNo": int(sno) if sno is not None else None,
         "shotId": row.get("grid_id"),
+        "packageId": int(package_id) if package_id is not None else None,
+        "packageName": row.get("package_name"),
+        "packageReceivedDate": to_iso(row.get("package_received_date")),
+        "packageRows": int(row["package_rows"]) if row.get("package_rows") is not None else None,
         "coordinator": row.get("coordinator"),
         "month": row.get("month"),
         "shotsReceivedDate": to_iso(row.get("shots_received_date")),
@@ -93,19 +105,27 @@ def _grid_to_json(row, sno):
     }
 
 
-_GRID_SELECT = """
-    SELECT grid_id, coordinator, month, shots_received_date, client_for_ref,
-           client_name, show_name, wip_eta, eta, shot_code, frames, tasks,
-           review_notes, status, delivered_on, work_station, shot_mandays,
-           approved_client_md, fl_eta, fl_mandays, created_at
-    FROM production_grid
-    ORDER BY created_at ASC,
-             CAST(SUBSTRING(grid_id, 5) AS UNSIGNED) ASC
+# Newest package first, then S.No inside each package (see packages.py).
+_GRID_SELECT = f"""
+    SELECT g.grid_id, g.coordinator, g.month, g.shots_received_date,
+           g.client_for_ref, g.client_name, g.show_name, g.wip_eta, g.eta,
+           g.shot_code, g.frames, g.tasks, g.review_notes, g.status,
+           g.delivered_on, g.work_station, g.shot_mandays,
+           g.approved_client_md, g.fl_eta, g.fl_mandays, g.created_at,
+           g.package_id, g.s_no,
+           p.package_name, p.received_date AS package_received_date,
+           pc.n AS package_rows
+    FROM production_grid g
+    LEFT JOIN {pkg.PACKAGES_TABLE} p ON p.id = g.package_id
+    LEFT JOIN (
+        SELECT package_id, COUNT(*) AS n FROM production_grid GROUP BY package_id
+    ) pc ON pc.package_id = g.package_id
+    {pkg.GRID_ORDER_SQL}
 """
 
-# Upper bound for one scroll page, so a bad client can't ask for everything
+# Upper bound for one page, so a bad client can't ask for everything
 # through the paged path (omit ``limit`` to get the full grid on purpose).
-_GRID_MAX_PAGE = 500
+_GRID_MAX_PAGE = 1000
 
 
 @production_bp.route("/grid", methods=["GET"])
@@ -118,9 +138,10 @@ def get_production_grid(current_user_id):
       offset  - rows to skip in the filtered result.
       filters - JSON, see ``grid_filters.parse_filters``.
 
-    ``sNo`` stays the row's position in the full, unfiltered grid (as before),
-    so a row keeps its S No whatever filter is active. Filtering runs in
-    Python with the same rules the frontend used, so results are unchanged.
+    Rows come newest package first, then by S.No inside the package.
+    ``sNo`` is the row's stored position in its package, so a row keeps its
+    S.No whatever filter or page is shown. Filtering runs in Python with the
+    same rules the frontend used, so results are unchanged.
     """
     user = get_user(current_user_id)
     if not _accessible_roles(user):
@@ -138,7 +159,7 @@ def get_production_grid(current_user_id):
 
     try:
         rows = run_query(_GRID_SELECT, fetch_all=True) or []
-        grid = [_grid_to_json(row, idx + 1) for idx, row in enumerate(rows)]
+        grid = [_grid_to_json(row) for row in rows]
         if grid_filters.has_active_filters(filters):
             grid = [r for r in grid if grid_filters.row_matches(r, filters)]
 
@@ -230,7 +251,8 @@ def production_grid_pickouts(current_user_id):
                    client_for_ref, client_name, show_name, wip_eta, eta,
                    shot_code, frames, tasks, review_notes, status,
                    delivered_on, work_station, shot_mandays,
-                   approved_client_md, fl_eta, fl_mandays, created_at
+                   approved_client_md, fl_eta, fl_mandays, created_at,
+                   package_id, s_no
             FROM production_grid
             WHERE DATE_FORMAT(eta, '%m-%d') IN (%s, %s)
             ORDER BY DATE_FORMAT(eta, '%m-%d') ASC, show_name ASC,
@@ -239,7 +261,7 @@ def production_grid_pickouts(current_user_id):
             (today_md, tomorrow_md),
             fetch_all=True,
         )
-        pickouts = [_grid_to_json(row, idx + 1) for idx, row in enumerate(rows)]
+        pickouts = [_grid_to_json(row) for row in rows]
         return success({"pickouts": pickouts, "total": len(pickouts)})
     except Exception as e:
         return failure(f"Failed to fetch production pickouts: {e}", 500)
@@ -378,8 +400,10 @@ def sync_production_grid(current_user_id):
                 (grid_id,),
                 fetch_one=True,
             )
-            old_json = _grid_to_json(old_row, None) or {}
-            new_json = _grid_to_json(new_row, None) or {}
+            old_json = _grid_to_json(old_row) or {}
+            new_json = _grid_to_json(new_row) or {}
+            if "shotsReceivedDate" in saved_fields and new_row.get("package_id"):
+                _refresh_package_received_date(new_row["package_id"])
             record_cell_changes(
                 GRID_PRODUCTION,
                 grid_id,
@@ -569,22 +593,52 @@ def _grid_db_params(row, status):
     )
 
 
+def _refresh_package_received_date(package_id):
+    """Keep a package's received date (its sort key) in step with its rows."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor(dictionary=True, buffered=True)
+        pkg.refresh_received_date(cursor, package_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+_PLACEMENTS = {"above", "below", "end"}
+
+
 @production_bp.route("/grid", methods=["POST"])
 @token_required
 def create_production_grid_row(current_user_id):
-    """Manually create a new production-grid row (own table).
+    """Create a production-grid row, optionally at a position in a package.
 
     Body: {"client": "...", "show": "...", "shotCode": "...",
-           "tasks": "ROTO", ...grid fields...}
-    Client/show are stored as plain names in production_grid (no dependency
-    on the shared clients/shows tables). If a HAND-CREATED row with the same
-    (client_name, show_name, tasks, shot_code, review_notes) already exists it
-    is UPDATED with the incoming data instead of creating a duplicate.
+           "tasks": "ROTO", ...grid fields...,
+           "packageId": 12,              (optional) package to add to
+           "anchorId": "GRID40",         (optional) row to insert next to
+           "placement": "above" | "below" | "end"}
 
-    Imported rows are never matched here: they carry a ``source_row_ref``
-    (the line number in the imported file) and each one is a distinct line of
-    the spreadsheet. Without this restriction a manual add could silently
-    overwrite an arbitrary imported line.
+    Where the row goes:
+
+    * ``anchorId`` + ``above``/``below``: into the anchor's package, taking
+      the anchor's S.No (above) or the next one (below). Every later row in
+      that package moves down by one; other packages are untouched. If the
+      anchor was deleted meanwhile the row is appended to ``packageId``.
+    * ``packageId`` (or ``placement: end``): appended to that package.
+    * Neither: appended to the package matching Client + Show, which is
+      created when there is none.
+
+    The response carries the new row's ``shotId`` (its permanent id),
+    ``packageId``, ``sNo`` and ``renumbered`` (``[{id, sNo}]`` of rows that
+    moved). The package is locked for the transaction, so concurrent inserts
+    never share an S.No, and saves keyed by ``shotId`` are never affected.
+
+    Legacy behaviour is kept for a create with no package or anchor: if a
+    HAND-CREATED row with the same (client, show, tasks, shot_code,
+    review_notes) already exists it is UPDATED instead of duplicated.
+    Imported rows (``source_row_ref`` set) are never matched.
     """
     user = get_user(current_user_id)
     if not _can_edit_concern(user):
@@ -600,6 +654,18 @@ def create_production_grid_row(current_user_id):
     if not shot_code or not tasks:
         return failure("shotCode and tasks (department) are required", 400)
 
+    anchor_id = _grid_null(data.get("anchorId"))
+    placement = (_grid_null(data.get("placement")) or "").lower()
+    if placement and placement not in _PLACEMENTS:
+        return failure("placement must be above, below or end", 400)
+    try:
+        requested_package = (
+            int(data["packageId"]) if data.get("packageId") not in (None, "") else None
+        )
+    except (TypeError, ValueError):
+        return failure("packageId must be a number", 400)
+    positioned = bool(anchor_id or requested_package)
+
     status = _grid_status(data.get("status"))
     params = _grid_db_params(data, status)
     review_notes = _grid_null(data.get("reviewNotes")) or ""
@@ -609,58 +675,104 @@ def create_production_grid_row(current_user_id):
         cursor = conn.cursor(dictionary=True, buffered=True)
 
         # The lookup below filters on source_row_ref, so make sure the column
-        # exists even on a database that predates migration_012.
+        # exists even on a database that predates migration_012. DDL commits
+        # implicitly, so it runs before the transaction starts.
         _ensure_grid_source_row_ref(cursor)
+        conn.start_transaction()
 
-        # Idempotency is scoped to hand-created rows only (source_row_ref IS
-        # NULL). Imported rows each own their own source_row_ref, so adding a
-        # row by hand can never overwrite one of them.
-        cursor.execute(
-            "SELECT grid_id FROM production_grid "
-            "WHERE client_name = %s AND show_name = %s AND tasks = %s "
-            "AND shot_code = %s AND COALESCE(review_notes, '') = COALESCE(%s, '') "
-            "AND source_row_ref IS NULL",
-            (client_name, show_name, tasks, shot_code, review_notes),
-        )
-        existing = cursor.fetchone()
-        if existing:
-            update_sql = f"""
-                UPDATE production_grid
-                SET {', '.join([f'{col} = %s' for col in GRID_INSERT_COLUMNS])},
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE grid_id = %s
-            """
-            cursor.execute(update_sql, (*params, existing["grid_id"]))
-            conn.commit()
-            write_activity_log(
-                current_user_id,
-                "Production Management",
-                "UPDATE",
-                "Production Grid",
-                existing["grid_id"],
-                {"source": "manual create", "status": status},
+        if not positioned:
+            # Idempotency is scoped to hand-created rows only (source_row_ref
+            # IS NULL), so adding a row by hand never overwrites an import.
+            cursor.execute(
+                "SELECT grid_id FROM production_grid "
+                "WHERE client_name = %s AND show_name = %s AND tasks = %s "
+                "AND shot_code = %s AND COALESCE(review_notes, '') = COALESCE(%s, '') "
+                "AND source_row_ref IS NULL",
+                (client_name, show_name, tasks, shot_code, review_notes),
             )
-            safe_broadcast_rows_changed(GRID_PRODUCTION, user)
-            return success(
-                {
-                    "shotId": existing["grid_id"],
-                    "message": "Row already exists — updated with incoming data.",
-                },
-                200,
+            existing = cursor.fetchone()
+            if existing:
+                update_sql = f"""
+                    UPDATE production_grid
+                    SET {', '.join([f'{col} = %s' for col in GRID_INSERT_COLUMNS])},
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE grid_id = %s
+                """
+                cursor.execute(update_sql, (*params, existing["grid_id"]))
+                conn.commit()
+                write_activity_log(
+                    current_user_id,
+                    "Production Management",
+                    "UPDATE",
+                    "Production Grid",
+                    existing["grid_id"],
+                    {"source": "manual create", "status": status},
+                )
+                safe_broadcast_rows_changed(GRID_PRODUCTION, user)
+                return success(
+                    {
+                        "shotId": existing["grid_id"],
+                        "message": "Row already exists — updated with incoming data.",
+                    },
+                    200,
+                )
+
+        # ── Which package, which S.No ──────────────────────────────────────
+        package_id = None
+        s_no = None
+        renumbered = []
+        if anchor_id and placement in ("above", "below"):
+            cursor.execute(
+                "SELECT package_id FROM production_grid WHERE grid_id = %s",
+                (anchor_id,),
             )
+            anchor = cursor.fetchone()
+            if anchor and anchor.get("package_id") is not None:
+                package_id = int(anchor["package_id"])
+                pkg.lock_package(cursor, package_id)
+                # Re-read under the lock with a *locking* read: a plain read
+                # would come from the snapshot taken before the lock and miss
+                # another coordinator's just-committed shift.
+                cursor.execute(
+                    "SELECT s_no FROM production_grid WHERE grid_id = %s FOR UPDATE",
+                    (anchor_id,),
+                )
+                anchor = cursor.fetchone()
+                if anchor and anchor.get("s_no") is not None:
+                    s_no = int(anchor["s_no"]) + (1 if placement == "below" else 0)
+                    renumbered = pkg.open_gap(cursor, package_id, s_no)
+        if package_id is None and requested_package is not None:
+            if pkg.lock_package(cursor, requested_package):
+                package_id = requested_package
+        if package_id is None:
+            package_id, _ = pkg.find_or_create_package(
+                cursor,
+                client_name,
+                show_name,
+                received_date=to_sql_date(data.get("shotsReceivedDate")),
+                coordinator=_grid_null(data.get("coordinator")),
+                month=_grid_null(data.get("month")),
+                client_for_ref=_grid_null(data.get("clientForRef")),
+            )
+            pkg.lock_package(cursor, package_id)
+        if s_no is None:
+            s_no = pkg.next_s_no(cursor, package_id)
 
         grid_id = _next_prefixed_id(
             cursor, "production_grid", "grid_id", "GRID", {}, "grid"
         )
         insert_sql = f"""
             INSERT INTO production_grid
-                (grid_id, client_name, show_name, shot_code,
+                (grid_id, client_name, show_name, shot_code, package_id, s_no,
                  {", ".join(GRID_INSERT_COLUMNS)})
-            VALUES (%s, %s, %s, %s, {", ".join(["%s"] * len(GRID_INSERT_COLUMNS))})
+            VALUES (%s, %s, %s, %s, %s, %s,
+                    {", ".join(["%s"] * len(GRID_INSERT_COLUMNS))})
         """
         cursor.execute(
-            insert_sql, (grid_id, client_name, show_name, shot_code, *params)
+            insert_sql,
+            (grid_id, client_name, show_name, shot_code, package_id, s_no, *params),
         )
+        pkg.refresh_received_date(cursor, package_id)
         conn.commit()
         write_activity_log(
             current_user_id,
@@ -668,11 +780,24 @@ def create_production_grid_row(current_user_id):
             "CREATE",
             "Production Grid",
             grid_id,
-            {"source": "manual create", "status": status},
+            {
+                "source": "manual create",
+                "status": status,
+                "packageId": package_id,
+                "sNo": s_no,
+                "anchorId": anchor_id,
+                "placement": placement or "end",
+            },
         )
         safe_broadcast_rows_changed(GRID_PRODUCTION, user)
         return success(
-            {"shotId": grid_id, "message": "Row created successfully"},
+            {
+                "shotId": grid_id,
+                "packageId": package_id,
+                "sNo": s_no,
+                "renumbered": renumbered,
+                "message": "Row created successfully",
+            },
             201,
         )
     except Exception as e:
@@ -680,6 +805,37 @@ def create_production_grid_row(current_user_id):
         return failure(f"Failed to create grid row: {e}", 500)
     finally:
         conn.close()
+
+
+@production_bp.route("/grid/packages", methods=["GET"])
+@token_required
+def list_production_packages(current_user_id):
+    """Packages in grid order (newest first) with their row counts.
+
+    Feeds "+ New row" (pick a package; its Client, Client for Ref, Show,
+    Month, Shots Received Date and Co-ordinator are filled in).
+    """
+    user = get_user(current_user_id)
+    if not _accessible_roles(user):
+        return failure("Access denied", 403)
+    try:
+        rows = run_query(
+            f"""
+            SELECT p.id, p.client_name, p.package_name, p.received_date,
+                   p.coordinator, p.month, p.client_for_ref,
+                   COUNT(g.grid_id) AS row_count
+            FROM {pkg.PACKAGES_TABLE} p
+            LEFT JOIN production_grid g ON g.package_id = p.id
+            GROUP BY p.id, p.client_name, p.package_name, p.received_date,
+                     p.coordinator, p.month, p.client_for_ref
+            HAVING COUNT(g.grid_id) > 0
+            ORDER BY p.received_date DESC, p.id DESC
+            """,
+            fetch_all=True,
+        ) or []
+        return success({"packages": [pkg.package_to_json(r) for r in rows]})
+    except Exception as e:
+        return failure(f"Failed to fetch packages: {e}", 500)
 
 
 @production_bp.route("/grid/bulk-upsert", methods=["POST"])
@@ -730,7 +886,6 @@ def bulk_upsert_production_grid(current_user_id):
         return success({"created": 0, "updated": 0, "errors": errors, "notes": []})
 
     conn = get_db()
-    conn.autocommit = False
     created = 0
     notes = []
     try:
@@ -745,9 +900,17 @@ def bulk_upsert_production_grid(current_user_id):
         insert_sql = f"""
             INSERT INTO production_grid
                 (grid_id, client_name, show_name, shot_code, source_row_ref,
-                 {", ".join(GRID_INSERT_COLUMNS)})
-            VALUES (%s, %s, %s, %s, %s, {", ".join(["%s"] * len(GRID_INSERT_COLUMNS))})
+                 package_id, s_no, {", ".join(GRID_INSERT_COLUMNS)})
+            VALUES (%s, %s, %s, %s, %s, %s, %s,
+                    {", ".join(["%s"] * len(GRID_INSERT_COLUMNS))})
         """
+        # Each line joins the package of its Client + Show (created on first
+        # sight) and is appended after that package's last S.No, so the
+        # file's order becomes the package's 1..N order.
+        package_ids = {}
+        next_sno = {}
+        touched_packages = set()
+        conn.start_transaction()
         for idx, row, shot_code, tasks, source_ref in valid_rows:
             client_name = _grid_null(row.get("client")) or ""
             show_name = _grid_null(row.get("show")) or ""
@@ -756,6 +919,22 @@ def bulk_upsert_production_grid(current_user_id):
                 row_for_insert = dict(row)
                 row_for_insert["tasks"] = tasks
                 params = _grid_db_params(row_for_insert, status)
+                key = pkg.package_key(client_name, show_name)
+                package_id = package_ids.get(key)
+                if package_id is None:
+                    package_id, _ = pkg.find_or_create_package(
+                        cursor,
+                        client_name,
+                        show_name,
+                        received_date=to_sql_date(row.get("shotsReceivedDate")),
+                        coordinator=_grid_null(row.get("coordinator")),
+                        month=_grid_null(row.get("month")),
+                        client_for_ref=_grid_null(row.get("clientForRef")),
+                    )
+                    pkg.lock_package(cursor, package_id)
+                    package_ids[key] = package_id
+                    next_sno[package_id] = pkg.next_s_no(cursor, package_id)
+                s_no = next_sno[package_id]
                 grid_id = _next_prefixed_id(
                     cursor,
                     "production_grid",
@@ -772,9 +951,13 @@ def bulk_upsert_production_grid(current_user_id):
                         show_name,
                         shot_code,
                         source_ref or None,
+                        package_id,
+                        s_no,
                         *params,
                     ),
                 )
+                next_sno[package_id] = s_no + 1
+                touched_packages.add(package_id)
                 write_activity_log(
                     current_user_id,
                     "Production Management",
@@ -787,6 +970,8 @@ def bulk_upsert_production_grid(current_user_id):
             except Exception as e:
                 errors.append(f"Row {idx}: {e}")
 
+        for package_id in touched_packages:
+            pkg.refresh_received_date(cursor, package_id)
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -822,10 +1007,26 @@ def delete_production_grid_row(current_user_id, grid_id):
     conn = None
     try:
         conn = get_db()
-        cursor = conn.cursor(buffered=True)
-        cursor.execute("DELETE FROM production_grid WHERE grid_id = %s", [grid_id])
-        if not cursor.rowcount:
+        cursor = conn.cursor(dictionary=True, buffered=True)
+        conn.start_transaction()
+        cursor.execute(
+            "SELECT package_id FROM production_grid WHERE grid_id = %s", [grid_id]
+        )
+        found = cursor.fetchone()
+        if not found:
+            conn.rollback()
             return failure("Production grid row not found", 404)
+        package_id = found.get("package_id")
+        if package_id is not None:
+            pkg.lock_package(cursor, package_id)
+        cursor.execute("DELETE FROM production_grid WHERE grid_id = %s", [grid_id])
+        renumbered = []
+        if package_id is not None:
+            # Close the gap: S.No stays 1..N inside the package.
+            renumbered = pkg.renumber_package(cursor, package_id)
+            pkg.delete_if_empty(cursor, package_id)
+            pkg.refresh_received_date(cursor, package_id)
+        conn.commit()
         write_activity_log(
             current_user_id,
             "Production Management",
@@ -835,9 +1036,15 @@ def delete_production_grid_row(current_user_id, grid_id):
         )
         safe_broadcast_rows_changed(GRID_PRODUCTION, user)
         return success(
-            {"message": "Grid row deleted successfully", "gridId": grid_id}
+            {
+                "message": "Grid row deleted successfully",
+                "gridId": grid_id,
+                "renumbered": renumbered,
+            }
         )
     except Exception as e:
+        if conn is not None:
+            conn.rollback()
         return failure(f"Failed to delete grid row: {e}", 500)
     finally:
         if conn is not None:
@@ -868,8 +1075,17 @@ def bulk_delete_production_grid(current_user_id):
     deleted = 0
     skipped = 0
     try:
-        conn.autocommit = False
-        cursor = conn.cursor(buffered=True)
+        cursor = conn.cursor(dictionary=True, buffered=True)
+        conn.start_transaction()
+        placeholders = ", ".join(["%s"] * len(grid_ids))
+        cursor.execute(
+            "SELECT DISTINCT package_id FROM production_grid "
+            f"WHERE grid_id IN ({placeholders}) AND package_id IS NOT NULL",
+            tuple(grid_ids),
+        )
+        package_ids = sorted(int(r["package_id"]) for r in cursor.fetchall() or [])
+        for package_id in package_ids:
+            pkg.lock_package(cursor, package_id)
         for grid_id in grid_ids:
             cursor.execute(
                 "DELETE FROM production_grid WHERE grid_id = %s", (grid_id,)
@@ -886,6 +1102,11 @@ def bulk_delete_production_grid(current_user_id):
                 )
             else:
                 skipped += 1
+        # Close the gaps: every touched package goes back to 1..N.
+        for package_id in package_ids:
+            pkg.renumber_package(cursor, package_id)
+            pkg.delete_if_empty(cursor, package_id)
+            pkg.refresh_received_date(cursor, package_id)
         conn.commit()
     except Exception as e:
         conn.rollback()

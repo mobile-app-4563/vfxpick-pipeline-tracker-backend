@@ -12,6 +12,7 @@ SHOT_STATUS_CATEGORY = "shotStatus"
 SUPERVISOR_STATUS_CATEGORY = "supervisorStatus"
 ARTIST_STATUS_CATEGORY = "artistStatus"
 BROAD_ACCESS_ROLE_CATEGORY = "broadAccessRole"
+CURRENCY_CATEGORY = "currency"
 
 
 def ensure_options_table():
@@ -64,6 +65,41 @@ def list_options(category):
         fetch_all=True,
     ) or []
     return [(r.get("value") or "").strip() for r in rows if (r.get("value") or "").strip()]
+
+
+def _distinct_grid_currencies():
+    rows = run_query(
+        "SELECT DISTINCT TRIM(currency) AS v FROM production_grid "
+        "WHERE currency IS NOT NULL AND TRIM(currency) <> ''",
+        fetch_all=True,
+    ) or []
+    return [r["v"] for r in rows]
+
+
+def list_currencies():
+    """Every currency offered in the application: the defaults, the ones users
+    added (``app_option_values``) and any that only exist on imported rows."""
+    from common.constants import DEFAULT_CURRENCIES
+
+    seed_options(CURRENCY_CATEGORY, DEFAULT_CURRENCIES)
+    ordered = []
+    seen = set()
+    for value in (
+        list(DEFAULT_CURRENCIES)
+        + list_options(CURRENCY_CATEGORY)
+        + sorted(_distinct_grid_currencies(), key=str.lower)
+    ):
+        key = value.lower()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(value)
+    return ordered
+
+
+def canonical_currency(value, currencies):
+    """``value`` as the currency list spells it, or None when it isn't there."""
+    wanted = " ".join(str(value or "").split()).lower()
+    return next((c for c in currencies if c.lower() == wanted), None)
 
 
 def effective_pipeline_departments():

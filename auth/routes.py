@@ -21,6 +21,7 @@ from common.options_store import (
     BROAD_ACCESS_ROLE_CATEGORY,
     SHOT_STATUS_CATEGORY,
     SUPERVISOR_STATUS_CATEGORY,
+    list_currencies,
     list_options,
     seed_options,
 )
@@ -162,6 +163,7 @@ def options():
             "supervisorStatuses": supervisor_statuses,
             "artistStatuses": artist_statuses,
             "broadAccessRoles": broad_access_roles,
+            "currencies": list_currencies(),
         }
     )
     cache.set(cache_key, payload, timeout=300)

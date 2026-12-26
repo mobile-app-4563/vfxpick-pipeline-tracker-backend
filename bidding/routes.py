@@ -1,6 +1,9 @@
-"""Bidding routes.
+"""Active Shows routes (the module was called Bidding).
 
-Manages supervisor bids, client bids, and artist bids on shots.
+The ``/api/bidding`` prefix, the ``/bidding`` menu key and the bid endpoints
+keep their names: stored permissions and existing clients depend on them.
+
+Lists the shows in progress (see active_shows.py) and manages supervisor bids, client bids, and artist bids on shots.
 Tracks bidding workflow: pending → approved → rejected.
 """
 
@@ -8,6 +11,7 @@ from flask import Blueprint, request
 
 from auth.middleware import token_required
 from access.routes import menu_granted_for_user
+from bidding import active_shows
 from common.audit import write_activity_log
 from common.db_utils import get_user, run_query
 from common.http import failure, success
@@ -24,7 +28,7 @@ def _can_access(user, department):
         return False
     if user["role"] in BROAD_ACCESS_ROLES:
         return True
-    # Users granted the Bidding menu in the Access Provider matrix may work
+    # Users granted the Active Shows menu in the Access Provider matrix may work
     # with any department, same as broad-access roles.
     if menu_granted_for_user(user, "/bidding"):
         return True
@@ -38,6 +42,60 @@ def _to_float(value, default=0.0):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+# Upper bound for one page of Active Shows.
+_ACTIVE_SHOWS_MAX_PAGE = 500
+
+
+@bidding_bp.route("/active-shows", methods=["GET"])
+@token_required
+def list_active_shows(current_user_id):
+    """Shows whose Client Status is WIP, one row per Client + Show + Pkg.
+
+    Query params (all optional): ``search``, ``client``, ``task``, ``limit``
+    (omitted = all rows) and ``offset``. ``summary`` and ``total`` cover every
+    row that passes the filters, not only the returned page.
+    """
+    from common.constants import BROAD_ACCESS_ROLES
+
+    user = get_user(current_user_id)
+    if not user or (
+        user["role"] not in BROAD_ACCESS_ROLES
+        and not menu_granted_for_user(user, "/bidding")
+    ):
+        return failure("You are not allowed to view active shows.", 403)
+
+    limit = request.args.get("limit", type=int)
+    offset = max(request.args.get("offset", type=int, default=0), 0)
+    if limit is not None:
+        limit = min(max(limit, 1), _ACTIVE_SHOWS_MAX_PAGE)
+
+    try:
+        groups = active_shows.group_rows(active_shows.fetch_wip_rows())
+        filtered = active_shows.filter_groups(
+            groups,
+            search=request.args.get("search", ""),
+            client=request.args.get("client", ""),
+            task=request.args.get("task", ""),
+        )
+        page = filtered[offset:] if limit is None else filtered[offset:offset + limit]
+        return success(
+            {
+                "rows": [
+                    {"sNo": offset + index, **row}
+                    for index, row in enumerate(page, start=1)
+                ],
+                "total": len(filtered),
+                "offset": offset,
+                "limit": limit,
+                "hasMore": offset + len(page) < len(filtered),
+                "summary": active_shows.summarize(filtered),
+                "options": active_shows.filter_options(groups),
+            }
+        )
+    except Exception as e:
+        return failure(f"Failed to fetch active shows: {e}", 500)
 
 
 @bidding_bp.route("/pending", methods=["GET"])

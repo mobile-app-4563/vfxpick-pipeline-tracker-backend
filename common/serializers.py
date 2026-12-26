@@ -33,7 +33,8 @@ def shot_to_json(row: dict) -> dict:
         "clientBid": float(row["client_bid"]) if row.get("client_bid") is not None else 0.0,
         "clientEta": to_iso(row.get("client_eta")),
         "notes": row.get("notes"),
-        "status": row.get("status"),
+        "status": row.get("status"),  # shown as "Client Status"
+        "internalStatus": row.get("internal_status"),
         "artistId": row.get("artist_id"),
         "artistName": row.get("artist_name"),
         "artistBid": float(row["artist_bid"]) if row.get("artist_bid") is not None else 0.0,
@@ -60,6 +61,7 @@ def shot_to_json(row: dict) -> dict:
         "comments": row.get("comments"),
         "complexity": row.get("complexity"),
         "priority": row.get("priority"),
+        "uploadedOn": to_iso(row.get("uploaded_on")),
         "fromRoto": row.get("from_roto"),
         "fromPaint": row.get("from_paint"),
         "fromMm": row.get("from_mm"),

@@ -18,6 +18,7 @@ Keep these in step with the Dart versions when either side changes.
 import json
 import re
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 
 # ─── Filter payload keys ──────────────────────────────────────────────────────
 # Free-text (substring) filters: grid JSON key -> matched as text.
@@ -46,7 +47,11 @@ CHIP_FILTER_KEYS = {
     "coordinator",
     "workStation",
     "month",
+    "currency",
 }
+
+# Chip option that stands for an empty cell.
+BLANK_OPTION = "blank"
 
 DATE_KEYS = {"shotsReceivedDate", "wipEta", "eta", "deliveredOn", "flEta"}
 
@@ -282,6 +287,102 @@ def department_matches_any(row_value, selected):
     return any(department_matches(row_value, option) for option in selected)
 
 
+# ─── Client Approved Cost ────────────────────────────────────────────────────
+# The column is text, so a cell can hold "1200", "$1,200.50", "USD 1200" or a
+# note such as "TBC". Only a cell that is exactly one amount is comparable;
+# anything else never matches a cost filter (and never raises).
+
+_AMOUNT = re.compile(
+    r"(?P<prefix>[^\d.,\-]*)"
+    r"(?P<number>-?(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d+)?|-?\.\d+)"
+    r"(?P<suffix>.*)"
+)
+_RUPEE_ABBREVIATION = re.compile(r"^rs\.", re.IGNORECASE)
+_CURRENCY_WORDS = {"rs", "usd", "eur", "euro", "euros", "inr", "gbp"}
+
+
+def _is_currency_mark(text, currency):
+    """True for the harmless text around an amount: nothing, a symbol, the
+    Indian "/-" ending or a currency name. "12k" or "10 per frame" is not."""
+    mark = text.strip().lower()
+    if mark in ("", "/-", "/="):
+        return True
+    if mark in _CURRENCY_WORDS or mark == (currency or "").strip().lower():
+        return True
+    return len(mark) <= 2 and not any(c.isalnum() or c in ".,-/" for c in mark)
+
+
+def parse_cost(value, currency=None):
+    """The amount in a Client Approved Cost cell as a Decimal, else None."""
+    if value is None:
+        return None
+    text = _RUPEE_ABBREVIATION.sub("", str(value).strip())
+    match = _AMOUNT.fullmatch(text.strip())
+    if not match:
+        return None
+    if not _is_currency_mark(match["prefix"], currency):
+        return None
+    if not _is_currency_mark(match["suffix"], currency):
+        return None
+    try:
+        return Decimal(match["number"].replace(",", ""))
+    except InvalidOperation:
+        return None
+
+
+def _parse_cost_bound(raw, label):
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        number = Decimal(str(raw).strip().replace(",", ""))
+    except InvalidOperation:
+        raise ValueError(f"{label} cost must be a number")
+    if not number.is_finite():
+        raise ValueError(f"{label} cost must be a number")
+    return number
+
+
+def parse_cost_filter(raw):
+    """Clean ``{"min", "max", "currency"}`` or None when no bound is given.
+
+    A currency is mandatory with a bound: amounts in different currencies are
+    never compared. "Blank" selects the rows that have no currency.
+    """
+    if not raw:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("cost must be an object")
+    low = _parse_cost_bound(raw.get("min"), "Minimum")
+    high = _parse_cost_bound(raw.get("max"), "Maximum")
+    if low is None and high is None:
+        return None
+    if low is not None and high is not None and low > high:
+        raise ValueError("Minimum cost cannot be greater than maximum cost")
+    currency = str(raw.get("currency") or "").strip()
+    if not currency:
+        raise ValueError("Choose a currency to filter by cost")
+    return {"min": low, "max": high, "currency": currency}
+
+
+def currency_matches(value, option):
+    """Exact (case-insensitive) currency match; "Blank" = no currency."""
+    text = normalize_chip(value)
+    wanted = normalize_chip(option)
+    return not text if wanted == BLANK_OPTION else text == wanted
+
+
+def cost_matches(row, cost):
+    """Inclusive min / max on Client Approved Cost, within one currency."""
+    if not currency_matches(row.get("currency"), cost["currency"]):
+        return False
+    amount = parse_cost(row.get("clientApprovedCost"), row.get("currency"))
+    if amount is None:
+        return False
+    if cost["min"] is not None and amount < cost["min"]:
+        return False
+    return cost["max"] is None or amount <= cost["max"]
+
+
 # ─── Request parsing + row predicate ─────────────────────────────────────────
 
 def parse_filters(raw):
@@ -289,11 +390,12 @@ def parse_filters(raw):
 
     Shape: {"department": "ROTO",
             "text": {"shotCode": "abc", ...},
-            "chips": {"status": ["WIP", "Hold"], ...}}
+            "chips": {"status": ["WIP", "Hold"], ...},
+            "cost": {"min": 100, "max": 500, "currency": "USD"}}
     Unknown keys and empty values are dropped. Raises ValueError on bad JSON.
     """
     if not raw:
-        return {"department": ALL_DEPARTMENTS, "text": {}, "chips": {}}
+        return {"department": ALL_DEPARTMENTS, "text": {}, "chips": {}, "cost": None}
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("filters must be a JSON object")
@@ -313,7 +415,12 @@ def parse_filters(raw):
         if cleaned:
             chips[key] = cleaned
 
-    return {"department": department or ALL_DEPARTMENTS, "text": text, "chips": chips}
+    return {
+        "department": department or ALL_DEPARTMENTS,
+        "text": text,
+        "chips": chips,
+        "cost": parse_cost_filter(data.get("cost")),
+    }
 
 
 def has_active_filters(filters):
@@ -321,6 +428,7 @@ def has_active_filters(filters):
         filters["department"] != ALL_DEPARTMENTS
         or bool(filters["text"])
         or bool(filters["chips"])
+        or filters.get("cost") is not None
     )
 
 
@@ -338,7 +446,14 @@ def row_matches(row, filters):
         if key == "tasks":
             if not department_matches_any(row.get("tasks"), selected):
                 return False
+        elif key == "currency":
+            # Exact, unlike the other chips: "USD" must not match "AUSD".
+            if not any(currency_matches(row.get(key), o) for o in selected):
+                return False
         elif not category_matches_any(row.get(key), selected):
             return False
+
+    if filters.get("cost") is not None and not cost_matches(row, filters["cost"]):
+        return False
 
     return True

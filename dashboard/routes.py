@@ -10,7 +10,7 @@ from flask import Blueprint, request
 
 from common.cache_instance import cache
 from auth.middleware import token_required
-from common.constants import DEPARTMENTS
+from common.constants import ACTIVE_SHOW_STATUS, DEPARTMENTS
 from common.db_utils import run_query, to_iso
 from common.http import success, failure
 from common.serializers import SHOT_SELECT, shot_to_json
@@ -25,7 +25,7 @@ def home_summary(_current_user_id):
 
     Computed from the production management grid (the Jan-Dec working file):
     a "pickout" is a grid row whose ETA falls today/tomorrow, and active shows
-    are the distinct client/show groups with the earliest ETA. Cached for
+    are the distinct client/show groups in WIP with the earliest ETA. Cached for
     2 minutes. Pass ?refresh=1 to bypass.
     """
     if request.args.get("refresh") != "1":
@@ -57,10 +57,12 @@ def home_summary(_current_user_id):
         SELECT client_name, show_name, MIN(eta) AS eta
         FROM production_grid
         WHERE eta IS NOT NULL AND TRIM(eta) <> ''
+          AND LOWER(TRIM(status)) = %s
         GROUP BY client_name, show_name
         ORDER BY eta ASC
         LIMIT 50
         """,
+        (ACTIVE_SHOW_STATUS,),
         fetch_all=True,
     ) or []
 

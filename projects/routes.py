@@ -30,6 +30,7 @@ from common.cell_history import (
 from common.constants import (
     ARTIST_STATUSES,
     BROAD_ACCESS_ROLES,
+    PROJECT_LISTING_STATUSES,
     SHOT_STATUSES,
     SUPERVISOR_STATUSES,
 )
@@ -384,7 +385,12 @@ def create_show(current_user_id, client_id):
 @projects_bp.route("/shots", methods=["GET"])
 @token_required
 def list_shots(current_user_id):
-    """List shots filtered by department / client / show / status with pagination."""
+    """List shots filtered by department / client / show / status with pagination.
+
+    ``scope=active`` (sent by the Projects listing) keeps only shots whose
+    Client Status is WIP or Waiting for approval, in both ``total`` and the
+    page. Without it every status is returned, as other modules expect.
+    """
     user = get_user(current_user_id)
     department = request.args.get("department")
     client_id = request.args.get("clientId")
@@ -427,6 +433,10 @@ def list_shots(current_user_id):
     if status:
         clauses.append("s.status = %s")
         params.append(status)
+    if (request.args.get("scope") or "").strip().lower() == "active":
+        placeholders = ", ".join(["%s"] * len(PROJECT_LISTING_STATUSES))
+        clauses.append(f"LOWER(TRIM(s.status)) IN ({placeholders})")
+        params.extend(PROJECT_LISTING_STATUSES)
 
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
 
@@ -490,6 +500,9 @@ def create_shot(current_user_id):
     status = data.get("status") or "Awaiting Approval"
     if status not in SHOT_STATUSES:
         return failure("Invalid status.", 400)
+    validation_error = _validate_new_shot_fields(data)
+    if validation_error:
+        return failure(validation_error, 400)
 
     shot_id = generate_prefixed_id("shots", "shot_id", "SHT", 0)
     run_query(
@@ -501,9 +514,11 @@ def create_shot(current_user_id):
              coordinator, level_of_shot, allocation_date, allocation_eta,
              starting_date, complete_date, daily_wip,
              consumed_mandays, saved_mandays, approved_version, approved_by,
-             comments, complexity, priority, from_roto, from_paint, from_mm, from_comp)
+             comments, complexity, priority, from_roto, from_paint, from_mm, from_comp,
+             internal_status, uploaded_on)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s)
         """,
         (
             shot_id,
@@ -539,6 +554,8 @@ def create_shot(current_user_id):
             data.get("fromPaint"),
             data.get("fromMm"),
             data.get("fromComp"),
+            data.get("internalStatus"),
+            to_sql_date(data.get("uploadedOn")),
         ),
     )
     row = run_query(SHOT_SELECT + " WHERE s.shot_id = %s", (shot_id,), fetch_one=True)
@@ -583,7 +600,34 @@ _SHOT_DATE_LABELS = {
     "completeDate": "Complete Date",
     "artistEta": "Artist ETA",
     "allocatedDate": "Allocated Date",
+    "uploadedOn": "Uploaded on",
 }
+
+# shots.internal_status is VARCHAR(120).
+_INTERNAL_STATUS_MAX = 120
+
+
+def _clean_internal_status(data):
+    """Trim ``internalStatus`` in place (blank -> NULL). Returns an error
+    message when it is too long, else None. Client Status is never touched."""
+    if "internalStatus" not in data:
+        return None
+    text = " ".join(str(data["internalStatus"] or "").split())
+    if len(text) > _INTERNAL_STATUS_MAX:
+        return f"Internal Status must be {_INTERNAL_STATUS_MAX} characters or fewer."
+    data["internalStatus"] = None if text in ("", "-", "—") else text
+    return None
+
+
+def _validate_new_shot_fields(data):
+    """Internal Status / Uploaded on for a new shot (other fields keep the
+    create endpoint's existing lenient handling)."""
+    raw = data.get("uploadedOn")
+    if raw is None or str(raw).strip() in ("", "-", "—"):
+        data["uploadedOn"] = None
+    elif to_sql_date(raw) is None:
+        return f"Uploaded on: '{raw}' is not a valid date."
+    return _clean_internal_status(data)
 
 
 def _validate_shot_updates(data):
@@ -631,7 +675,7 @@ def _validate_shot_updates(data):
             continue
         if to_sql_date(raw) is None:
             return f"{label}: '{raw}' is not a valid date."
-    return None
+    return _clean_internal_status(data)
 
 
 def _locked_field(shot_id, data, user_id):
@@ -694,6 +738,7 @@ def update_shot(current_user_id, shot_id):
         "clientEta": "client_eta",
         "notes": "notes",
         "status": "status",
+        "internalStatus": "internal_status",
         "description": "description",
         "dueDate": "due_date",
         "clientFeedback": "client_feedback",
@@ -716,6 +761,7 @@ def update_shot(current_user_id, shot_id):
         "fromPaint": "from_paint",
         "fromMm": "from_mm",
         "fromComp": "from_comp",
+        "uploadedOn": "uploaded_on",
     }
     sets = []
     params = []
@@ -728,6 +774,7 @@ def update_shot(current_user_id, shot_id):
         "completeDate",
         "artistEta",
         "allocatedDate",
+        "uploadedOn",
     }
     for json_key, column in field_map.items():
         if json_key in data:
@@ -1098,6 +1145,12 @@ def bulk_upsert_shots(current_user_id):
                 from_mm = %s, from_comp = %s
             WHERE shot_id = %s
         """
+        # Newer columns: only written when the file/client supplies them, so
+        # re-importing an older file never blanks them.
+        optional_columns = (
+            ("internalStatus", "internal_status", _import_internal_status),
+            ("uploadedOn", "uploaded_on", to_sql_date),
+        )
 
         insert_sql = """
             INSERT INTO shots
@@ -1153,12 +1206,25 @@ def bulk_upsert_shots(current_user_id):
             )
 
             if existing_key in existing_map:
-                cursor.execute(update_sql, (*params, existing_map[existing_key]))
+                shot_id = existing_map[existing_key]
+                cursor.execute(update_sql, (*params, shot_id))
                 updated += 1
             else:
                 shot_id = generate_prefixed_id_cursor(cursor, "shots", "shot_id", "SHT", 0)
                 cursor.execute(insert_sql, (shot_id, show_id, department, shot_code, *params))
                 created += 1
+
+            extra = [
+                (column, convert(row[key]))
+                for key, column, convert in optional_columns
+                if key in row
+            ]
+            if extra:
+                cursor.execute(
+                    f"UPDATE shots SET {', '.join(f'{c} = %s' for c, _ in extra)} "
+                    "WHERE shot_id = %s",
+                    (*[v for _, v in extra], shot_id),
+                )
 
         conn.commit()
     except Exception as exc:
@@ -1193,6 +1259,11 @@ def generate_prefixed_id_cursor(cursor, table_name, id_column, prefix, start_num
     cursor.execute(f"SELECT COUNT(*) AS cnt FROM {table_name}")
     row = cursor.fetchone()
     return f"{prefix}{start_number + row['cnt'] + 1}"
+
+
+def _import_internal_status(value):
+    text = " ".join(str(value or "").split())
+    return text[:_INTERNAL_STATUS_MAX] or None
 
 
 def _build_upsert_params():

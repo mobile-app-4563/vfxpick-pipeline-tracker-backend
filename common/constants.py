@@ -25,6 +25,18 @@ SHOT_STATUSES = [
     "Rough Cost Shared",
 ]
 
+# "Client Status" values the Projects listing shows. "Awaiting Approval" is how
+# this application stores "Waiting for approval"; both spellings are accepted.
+# Compared trimmed and lower-cased.
+PROJECT_LISTING_STATUSES = ["wip", "awaiting approval", "waiting for approval"]
+
+# "Client Status" of a show that is currently active (Active Shows module).
+ACTIVE_SHOW_STATUS = "wip"
+
+# Currencies available out of the box. Users add more from the application;
+# those are stored in app_option_values (see common/options_store.py).
+DEFAULT_CURRENCIES = ["USD", "Euro", "INR", "GBP"]
+
 # Supervisor / team lead review status for a shot.
 SUPERVISOR_STATUSES = ["Feedback", "Approved", "Hold"]
 

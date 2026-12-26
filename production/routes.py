@@ -18,6 +18,7 @@ from access.routes import (
 from common.constants import BROAD_ACCESS_ROLES
 from collab.presence import hub, safe_broadcast_row, safe_broadcast_rows_changed
 from common.audit import write_activity_log
+from common.cache_instance import cache
 from common.cell_history import (
     GRID_PRODUCTION,
     diff_values,
@@ -32,6 +33,12 @@ from common.db_utils import (
     to_sql_date,
 )
 from common.http import failure, success
+from common.options_store import (
+    CURRENCY_CATEGORY,
+    canonical_currency,
+    list_currencies,
+    upsert_option,
+)
 from database.connection import get_db
 from production import grid_filters
 from production import packages as pkg
@@ -39,7 +46,8 @@ from production import packages as pkg
 production_bp = Blueprint("production", __name__)
 
 # ─── Production Management Grid (Excel template columns) ───────────────────
-# Maps the 20 Excel-template columns to production_grid table columns.
+# Maps the 20 Excel-template columns, plus Client Approved Cost and Currency,
+# to production_grid table columns.
 # The grid lives in its own dedicated table (production_grid) so it never
 # mixes with the Projects module's `shots` data.
 GRID_FIELDS = {
@@ -62,11 +70,13 @@ GRID_FIELDS = {
     "approvedClientMd": "approved_client_md",
     "flEta": "fl_eta",
     "flMandays": "fl_mandays",
+    "clientApprovedCost": "client_approved_cost",
+    "currency": "currency",
 }
 
 
 def _grid_to_json(row, sno=None):
-    """Convert a production_grid row into the 20-column grid payload.
+    """Convert a production_grid row into the grid payload.
 
     ``sNo`` is the row's position inside its package (``s_no``), never its
     index in a page or a filtered result.
@@ -102,6 +112,8 @@ def _grid_to_json(row, sno=None):
         "approvedClientMd": float(row["approved_client_md"]) if row.get("approved_client_md") is not None else 0.0,
         "flEta": to_iso(row.get("fl_eta")),
         "flMandays": float(row["fl_mandays"]) if row.get("fl_mandays") is not None else 0.0,
+        "clientApprovedCost": row.get("client_approved_cost"),
+        "currency": row.get("currency"),
     }
 
 
@@ -111,7 +123,8 @@ _GRID_SELECT = f"""
            g.client_for_ref, g.client_name, g.show_name, g.wip_eta, g.eta,
            g.shot_code, g.frames, g.tasks, g.review_notes, g.status,
            g.delivered_on, g.work_station, g.shot_mandays,
-           g.approved_client_md, g.fl_eta, g.fl_mandays, g.created_at,
+           g.approved_client_md, g.fl_eta, g.fl_mandays,
+           g.client_approved_cost, g.currency, g.created_at,
            g.package_id, g.s_no,
            p.package_name, p.received_date AS package_received_date,
            pc.n AS package_rows
@@ -213,6 +226,8 @@ def get_production_grid_filter_options(current_user_id):
             ) or []
             values[key] = [r["v"] for r in rows]
 
+        values["currency"] = list_currencies()
+
         note_rows = run_query(
             "SELECT TRIM(review_notes) AS v, COUNT(*) AS n FROM production_grid "
             "WHERE review_notes IS NOT NULL AND TRIM(review_notes) <> '' "
@@ -224,6 +239,63 @@ def get_production_grid_filter_options(current_user_id):
         return success({"values": values, "reviewNotes": review_notes})
     except Exception as e:
         return failure(f"Failed to fetch filter options: {e}", 500)
+
+
+@production_bp.route("/currencies", methods=["GET"])
+@token_required
+def get_currencies(current_user_id):
+    """Currencies for the Currency dropdown (defaults + the ones users added)."""
+    if not _accessible_roles(get_user(current_user_id)):
+        return failure("Access denied", 403)
+    try:
+        return success({"currencies": list_currencies()})
+    except Exception as e:
+        return failure(f"Failed to fetch currencies: {e}", 500)
+
+
+@production_bp.route("/currencies", methods=["POST"])
+@token_required
+def add_currency(current_user_id):
+    """Add a currency to the shared list. Body: {"currency": "AED"}.
+
+    Adding one that exists (any letter case) returns the existing entry.
+    """
+    if not _can_edit_concern(get_user(current_user_id)):
+        return failure("Access denied", 403)
+    data = request.get_json(silent=True) or {}
+    currency = " ".join(str(data.get("currency") or "").split())
+    if not currency:
+        return failure("currency is required.", 400)
+    if len(currency) > 50:
+        return failure("Currency must be 50 characters or fewer.", 400)
+    if not any(ch.isalpha() for ch in currency):
+        return failure("Currency must contain at least one letter.", 400)
+    if currency.lower() == "blank":
+        return failure("'Blank' is reserved for rows without a currency.", 400)
+    try:
+        existing = canonical_currency(currency, list_currencies())
+        if existing is None:
+            upsert_option(CURRENCY_CATEGORY, currency)
+            write_activity_log(
+                current_user_id,
+                "Production Management",
+                "CREATE",
+                "Currency",
+                currency,
+                {},
+            )
+        # /auth/options carries the list too.
+        cache.delete("app_options")
+        return success(
+            {
+                "currency": existing or currency,
+                "currencies": list_currencies(),
+                "created": existing is None,
+            },
+            200 if existing else 201,
+        )
+    except Exception as e:
+        return failure(f"Failed to add currency: {e}", 500)
 
 
 @production_bp.route("/pickouts", methods=["GET"])
@@ -251,7 +323,8 @@ def production_grid_pickouts(current_user_id):
                    client_for_ref, client_name, show_name, wip_eta, eta,
                    shot_code, frames, tasks, review_notes, status,
                    delivered_on, work_station, shot_mandays,
-                   approved_client_md, fl_eta, fl_mandays, created_at,
+                   approved_client_md, fl_eta, fl_mandays,
+                   client_approved_cost, currency, created_at,
                    package_id, s_no
             FROM production_grid
             WHERE DATE_FORMAT(eta, '%m-%d') IN (%s, %s)
@@ -271,8 +344,11 @@ _GRID_INT_FIELDS = {"frames"}
 _GRID_DECIMAL_FIELDS = {"shotMandays", "approvedClientMd", "flMandays"}
 
 
-def _validate_grid_value(client_key, db_column, value):
+def _validate_grid_value(client_key, db_column, value, currencies=None):
     """Validate one edited cell. Returns (ok, sql_value, error_message).
+
+    Client Approved Cost is free text. Currency must be one of ``currencies``
+    (matched case-insensitively and stored the way the list spells it).
 
     Frames must be a whole number, man-days a non-negative decimal and date
     columns a recognisable date. Blank always clears the cell (NULL). Before
@@ -303,6 +379,13 @@ def _validate_grid_value(client_key, db_column, value):
                 return False, None, f"'{value}' is not a whole number"
             return True, int(number), None
         return True, round(number, 2), None
+    if client_key == "currency":
+        known = canonical_currency(
+            value, list_currencies() if currencies is None else currencies
+        )
+        if known is None:
+            return False, None, f"'{value}' is not in the currency list. Add it first."
+        return True, known, None
     return True, str(value).strip(), None
 
 
@@ -335,6 +418,15 @@ def sync_production_grid(current_user_id):
     updated_count = 0
     errors = []
     cell_errors = []
+    # Read the currency list once per request, and only when it is needed.
+    currencies = (
+        list_currencies()
+        if any(
+            isinstance(entry, dict) and "currency" in (entry.get("updates") or {})
+            for entry in rows
+        )
+        else []
+    )
 
     for idx, entry in enumerate(rows):
         try:
@@ -372,7 +464,7 @@ def sync_production_grid(current_user_id):
                     )
                     continue
                 ok, value, message = _validate_grid_value(
-                    client_key, db_column, updates[client_key]
+                    client_key, db_column, updates[client_key], currencies
                 )
                 if not ok:
                     cell_errors.append(
@@ -456,7 +548,16 @@ GRID_INSERT_COLUMNS = [
     "approved_client_md",
     "fl_eta",
     "fl_mandays",
+    "client_approved_cost",
+    "currency",
 ]
+
+# Columns added after the first API version -> their JSON key. A client that
+# does not send the key must not blank the stored value.
+_OPTIONAL_GRID_COLUMNS = {
+    "client_approved_cost": "clientApprovedCost",
+    "currency": "currency",
+}
 
 # Grid JSON key -> DB column (a superset of GRID_FIELDS including shotCode).
 # Note: GRID_FIELDS (above) is the live mapping used by /grid/sync; this map
@@ -571,8 +672,18 @@ def _next_prefixed_id(cursor, table, id_column, prefix, id_state, key):
     return f"{prefix}{seq}"
 
 
-def _grid_db_params(row, status):
-    """Convert a grid JSON row into the flat param tuple for INSERT/UPDATE."""
+def _grid_currency(value, currencies):
+    """Currency for a created/imported row: the list's spelling when it is a
+    known currency, otherwise exactly as written (import copies the file)."""
+    text = _grid_null(value)
+    if text is None:
+        return None
+    return canonical_currency(text, currencies) or text
+
+
+def _grid_db_params(row, status, currencies):
+    """Convert a grid JSON row into the flat param tuple for INSERT/UPDATE
+    (same order as GRID_INSERT_COLUMNS)."""
     return (
         row.get("coordinator"),
         row.get("month"),
@@ -590,6 +701,8 @@ def _grid_db_params(row, status):
         _grid_float(row.get("approvedClientMd")),
         to_sql_date(row.get("flEta")),
         _grid_float(row.get("flMandays")),
+        _grid_null(row.get("clientApprovedCost")),
+        _grid_currency(row.get("currency"), currencies),
     )
 
 
@@ -667,7 +780,11 @@ def create_production_grid_row(current_user_id):
     positioned = bool(anchor_id or requested_package)
 
     status = _grid_status(data.get("status"))
-    params = _grid_db_params(data, status)
+    currencies = list_currencies()
+    currency = _grid_null(data.get("currency"))
+    if currency and canonical_currency(currency, currencies) is None:
+        return failure(f"'{currency}' is not in the currency list. Add it first.", 400)
+    params = _grid_db_params(data, status, currencies)
     review_notes = _grid_null(data.get("reviewNotes")) or ""
 
     conn = get_db()
@@ -692,13 +809,21 @@ def create_production_grid_row(current_user_id):
             )
             existing = cursor.fetchone()
             if existing:
+                updates = [
+                    (col, value)
+                    for col, value in zip(GRID_INSERT_COLUMNS, params)
+                    if col not in _OPTIONAL_GRID_COLUMNS
+                    or _OPTIONAL_GRID_COLUMNS[col] in data
+                ]
                 update_sql = f"""
                     UPDATE production_grid
-                    SET {', '.join([f'{col} = %s' for col in GRID_INSERT_COLUMNS])},
+                    SET {', '.join([f'{col} = %s' for col, _ in updates])},
                         updated_at = CURRENT_TIMESTAMP
                     WHERE grid_id = %s
                 """
-                cursor.execute(update_sql, (*params, existing["grid_id"]))
+                cursor.execute(
+                    update_sql, (*[v for _, v in updates], existing["grid_id"])
+                )
                 conn.commit()
                 write_activity_log(
                     current_user_id,
@@ -885,6 +1010,7 @@ def bulk_upsert_production_grid(current_user_id):
     if not valid_rows:
         return success({"created": 0, "updated": 0, "errors": errors, "notes": []})
 
+    currencies = list_currencies()
     conn = get_db()
     created = 0
     notes = []
@@ -918,7 +1044,7 @@ def bulk_upsert_production_grid(current_user_id):
                 status = _grid_status(row.get("status"))
                 row_for_insert = dict(row)
                 row_for_insert["tasks"] = tasks
-                params = _grid_db_params(row_for_insert, status)
+                params = _grid_db_params(row_for_insert, status, currencies)
                 key = pkg.package_key(client_name, show_name)
                 package_id = package_ids.get(key)
                 if package_id is None:

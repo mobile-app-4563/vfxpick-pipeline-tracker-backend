@@ -368,7 +368,7 @@ ON DUPLICATE KEY UPDATE is_system = 1, sort_order = VALUES(sort_order),
 INSERT INTO menus (route, label, sort_order) VALUES
 ('/home', 'Home', 10),
 ('/dashboard', 'Dashboard', 20),
-('/bidding', 'Bidding', 30),
+('/bidding', 'Active Shows', 30),
 ('/projects', 'Projects', 40),
 ('/production-management', 'Production Management', 50),
 ('/assets', 'Assets', 60),

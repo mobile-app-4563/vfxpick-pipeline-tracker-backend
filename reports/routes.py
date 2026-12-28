@@ -11,9 +11,12 @@ from flask import Blueprint, request, send_file
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from access.routes import menu_granted_for_user
 from auth.middleware import token_required
-from common.db_utils import run_query, to_iso
+from common.db_utils import get_user, run_query, to_iso
 from common.http import failure, success
+from common.options_store import effective_pipeline_departments
+from reports.trends import METRICS, PERIODS, build_trends, visible_teams
 
 reports_bp = Blueprint("reports", __name__)
 
@@ -157,6 +160,39 @@ def report(_current_user_id):
         for r in rows
     ]
     return success({"department": department, "items": items})
+
+
+@reports_bp.route("/trends", methods=["GET"])
+@token_required
+def trends(current_user_id):
+    """Shows / shots / clients per team over a week, month or year.
+
+    Query: period=week|month|year, metric=shows|shots|clients and
+    date=YYYY-MM-DD (any day inside the wanted period, default today).
+    """
+    user = get_user(current_user_id)
+    if not menu_granted_for_user(user, "/reports"):
+        return failure("You are not allowed to view reports.", 403)
+
+    period = (request.args.get("period") or "week").strip().lower()
+    if period not in PERIODS:
+        return failure("period must be week, month or year.", 400)
+    metric = (request.args.get("metric") or "shows").strip().lower()
+    if metric not in METRICS:
+        return failure("metric must be shows, shots or clients.", 400)
+
+    anchor = date.today()
+    raw_date = (request.args.get("date") or "").strip()
+    if raw_date:
+        try:
+            anchor = datetime.strptime(raw_date, "%Y-%m-%d").date()
+        except ValueError:
+            return failure("Invalid date format. Use YYYY-MM-DD.", 400)
+        if not 1900 <= anchor.year <= 9998:
+            return failure("date is out of range.", 400)
+
+    teams = visible_teams(user, effective_pipeline_departments())
+    return success(build_trends(period, metric, teams, anchor))
 
 
 @reports_bp.route("/export", methods=["POST"])

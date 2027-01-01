@@ -6,9 +6,9 @@ from datetime import date
 from bidding import active_shows as a
 
 
-def row(i, client, show, tasks="Roto", eta=None, shot=None):
+def row(i, client, show, tasks="Roto", eta=None, shot=None, md=0):
     return {"grid_id": f"GRID{i}", "client_name": client, "show_name": show,
-            "tasks": tasks, "eta": eta, "shot_code": shot}
+            "tasks": tasks, "eta": eta, "shot_code": shot, "shot_mandays": md}
 
 
 ROWS = [
@@ -41,7 +41,7 @@ class Grouping(unittest.TestCase):
     def setUp(self):
         self.groups = a.group_rows(ROWS)
 
-    def test_one_row_per_client_show_package_in_eta_order(self):
+    def test_one_row_per_client_show_package_in_package_order(self):
         self.assertEqual(
             [(g["client"], g["show"], g["pkg"]) for g in self.groups],
             [("120", "KALSHI", "Pkg_1"), ("120", "KALSHI", "Pkg_2"),
@@ -64,6 +64,33 @@ class Grouping(unittest.TestCase):
             a.summarize([]),
             {"activeClients": 0, "activeShows": 0, "activeShots": 0},
         )
+
+    def test_shows_stay_together_whatever_their_eta(self):
+        groups = a.group_rows([
+            row(1, "9", "Zed_Pkg_1", eta=date(2026, 1, 1)),
+            row(2, "9", "Alpha_Pkg_2", eta=date(2026, 3, 1)),
+            row(3, "9", "Alpha_Pkg_1"),
+        ])
+        self.assertEqual(
+            [(g["show"], g["pkg"]) for g in groups],
+            [("Alpha", "Pkg_1"), ("Alpha", "Pkg_2"), ("Zed", "Pkg_1")],
+        )
+
+    def test_department_table(self):
+        groups = a.group_rows([
+            row(1, "9", "A_Pkg_1", "Roto, Paint", date(2026, 9, 9), "S1", 2.5),
+            row(2, "9", "A_Pkg_2", "roto", date(2026, 9, 5), "S2", 1),
+            row(3, "9", "B", "CGI", None, "S3", 4),
+        ])
+        table = {d["department"]: d for d in a.summarize_departments(groups)}
+        self.assertEqual(list(table), ["ROTO", "PAINT", "MM", "COMP", "CGI"])
+        self.assertEqual(
+            table["ROTO"],
+            {"department": "ROTO", "totalShows": 1, "mandays": 3.5, "eta": "2026-09-05"},
+        )
+        self.assertEqual((table["CGI"]["totalShows"], table["CGI"]["mandays"]), (1, 4))
+        self.assertEqual(table["COMP"]["totalShows"], 0)
+        self.assertIsNone(table["MM"]["eta"])
 
     def test_filters(self):
         def names(**f):

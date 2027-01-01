@@ -11,8 +11,11 @@ Rules (see database/migration_018_production_packages.sql):
 * ``s_no`` is only a display sequence. Inserting a row between S.No 2 and 3
   gives the new row 3 and shifts 3..N to 4..N+1 inside the same package;
   deleting compacts the package back to 1..N. Other packages never move.
-* Rows are grouped by ``package_id``, not by the free-text Show column, and
-  never by Shot ID (one shot has a row per task inside a package).
+* Rows are grouped by ``package_id``, never by Shot ID (one shot has a row per
+  task inside a package).
+* ``package_id`` always agrees with the row's Client + Show: changing either
+  moves the row to the matching package (:func:`regroup_rows`), so a package
+  header never sits above rows of another Show.
 
 Every helper here takes an open cursor (``dictionary=True``) and runs inside
 the caller's transaction. Writers lock the package row first
@@ -165,6 +168,79 @@ def refresh_received_date(cursor, package_id):
         "WHERE g.package_id = p.id) WHERE p.id = %s",
         (package_id,),
     )
+
+
+def belongs_to(client_name, show_name, package):
+    """True when Client + Show name this package (a ``production_packages``
+    row). A blank Client or Show says nothing, so it never contradicts it."""
+    client, show = package_key(client_name, show_name)
+    package_client, package_show = package_key(
+        package.get("client_name"), package.get("package_name")
+    )
+    return (not client or client == package_client) and (
+        not show or show == package_show
+    )
+
+
+def regroup_rows(cursor, grid_ids):
+    """Move rows whose Client / Show no longer match their package.
+
+    Each goes to the end of the package of its Client + Show (created when
+    there is none), keeping the rows' relative order. The packages they leave
+    are compacted back to 1..N, or removed when nothing is left. Returns the
+    ids that moved.
+    """
+    if not grid_ids:
+        return []
+    marks = ", ".join(["%s"] * len(grid_ids))
+    cursor.execute(
+        "SELECT g.grid_id, g.client_name, g.show_name, g.package_id, "
+        "g.coordinator, g.month, g.client_for_ref, g.shots_received_date, "
+        "p.client_name AS package_client, p.package_name "
+        "FROM production_grid g "
+        f"LEFT JOIN {PACKAGES_TABLE} p ON p.id = g.package_id "
+        f"WHERE g.grid_id IN ({marks}) ORDER BY g.package_id, g.s_no",
+        tuple(grid_ids),
+    )
+    moving = []
+    for row in cursor.fetchall() or []:
+        package = {
+            "client_name": row.get("package_client"),
+            "package_name": row.get("package_name"),
+        }
+        if row.get("package_id") is not None and belongs_to(
+            row["client_name"], row["show_name"], package
+        ):
+            continue
+        target, _ = find_or_create_package(
+            cursor,
+            clean(row["client_name"]) or clean(package["client_name"]),
+            clean(row["show_name"]) or clean(package["package_name"]),
+            received_date=row.get("shots_received_date"),
+            coordinator=row.get("coordinator"),
+            month=row.get("month"),
+            client_for_ref=row.get("client_for_ref"),
+        )
+        if target != row.get("package_id"):
+            moving.append((row["grid_id"], row.get("package_id"), target))
+
+    sources = {source for _, source, _ in moving if source is not None}
+    targets = {target for _, _, target in moving}
+    # One fixed lock order, so two saves can't deadlock on the same packages.
+    for package_id in sorted(sources | targets):
+        lock_package(cursor, package_id)
+    upcoming = {t: next_s_no(cursor, t) for t in targets}
+    for grid_id, _, target in moving:
+        cursor.execute(
+            "UPDATE production_grid SET package_id = %s, s_no = %s WHERE grid_id = %s",
+            (target, upcoming[target], grid_id),
+        )
+        upcoming[target] += 1
+    for package_id in sorted(sources | targets):
+        renumber_package(cursor, package_id)
+        refresh_received_date(cursor, package_id)
+        delete_if_empty(cursor, package_id)
+    return [grid_id for grid_id, _, _ in moving]
 
 
 def package_to_json(row):

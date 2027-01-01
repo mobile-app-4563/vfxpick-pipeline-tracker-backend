@@ -30,7 +30,6 @@ from common.cell_history import (
 from common.constants import (
     ARTIST_STATUSES,
     BROAD_ACCESS_ROLES,
-    PROJECT_LISTING_STATUSES,
     SHOT_STATUSES,
     SUPERVISOR_STATUSES,
 )
@@ -39,6 +38,7 @@ from common.http import failure, success
 from common.options_store import effective_pipeline_departments
 from common.serializers import SHOT_SELECT, shot_to_json
 from database.connection import get_db
+from projects import assignments
 from users import repository as users_repo
 
 projects_bp = Blueprint("projects", __name__)
@@ -382,16 +382,48 @@ def create_show(current_user_id, client_id):
     )
 
 
+def _list_production_shots(user, scope):
+    """``GET /shots?scope=...``: optional ``status``, ``client``, ``show`` (by
+    name), ``department``, ``limit`` and ``offset``."""
+    if not _accessible_departments(user):
+        return failure("You do not have access to any department.", 403)
+    sees_all = user["role"] in BROAD_ACCESS_ROLES or menu_granted_for_user(
+        user, "/projects"
+    )
+    args = request.args
+    rows = assignments.list_rows(
+        scope=scope,
+        status=args.get("status", ""),
+        client=args.get("client", ""),
+        show=args.get("show", ""),
+        department=args.get("department", ""),
+        own_department=None if sees_all else user["department"],
+    )
+    offset = max(args.get("offset", type=int, default=0), 0)
+    limit = args.get("limit", type=int)
+    end = None if limit is None else offset + max(limit, 1)
+    return success({
+        "shots": rows[offset:end],
+        "total": len(rows),
+        "limit": limit,
+        "offset": offset,
+    })
+
+
 @projects_bp.route("/shots", methods=["GET"])
 @token_required
 def list_shots(current_user_id):
     """List shots filtered by department / client / show / status with pagination.
 
-    ``scope=active`` (sent by the Projects listing) keeps only shots whose
-    Client Status is WIP or Waiting for approval, in both ``total`` and the
-    page. Without it every status is returned, as other modules expect.
+    ``scope`` is sent by the Projects grid and lists the live Production rows
+    with their artist assignments (see projects/assignments.py): ``active`` =
+    Client Status WIP or waiting for approval, ``all`` = every shot. Without
+    it the ``shots`` table is listed, as Tasks and the other modules expect.
     """
     user = get_user(current_user_id)
+    scope = (request.args.get("scope") or "").strip().lower()
+    if scope in ("active", "all"):
+        return _list_production_shots(user, scope)
     department = request.args.get("department")
     client_id = request.args.get("clientId")
     show_id = request.args.get("showId")
@@ -433,10 +465,6 @@ def list_shots(current_user_id):
     if status:
         clauses.append("s.status = %s")
         params.append(status)
-    if (request.args.get("scope") or "").strip().lower() == "active":
-        placeholders = ", ".join(["%s"] * len(PROJECT_LISTING_STATUSES))
-        clauses.append(f"LOWER(TRIM(s.status)) IN ({placeholders})")
-        params.extend(PROJECT_LISTING_STATUSES)
 
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
 

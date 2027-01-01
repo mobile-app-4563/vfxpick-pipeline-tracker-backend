@@ -270,6 +270,30 @@ def normalize_grid_tasks(raw):
     return ", ".join(ordered)
 
 
+# Words that stay upper case when a Tasks / Department value is title-cased.
+_TASK_ACRONYMS = {"MM", "CGI", "FX", "VFX", "DMP", "UV", "2D", "3D", "CG"}
+_TASK_WORD = re.compile(r"[A-Za-z0-9]+")
+
+
+def title_case_tasks(raw):
+    """Tasks the way every grid spells them: "ROTO, camera track" ->
+    "Roto, Camera Track". Abbreviations (MM, CGI, ...) stay upper case and
+    separators are kept as typed. None is returned unchanged.
+
+    Port of ``titleCaseTasks`` in ``grid_department_mapper.dart``. Comparing
+    tasks is case-insensitive everywhere, so only the spelling changes.
+    """
+    if raw is None:
+        return None
+
+    def word(match):
+        text = match.group(0)
+        upper = text.upper()
+        return upper if upper in _TASK_ACRONYMS else upper[:1] + text[1:].lower()
+
+    return _TASK_WORD.sub(word, str(raw).strip())
+
+
 def department_matches(row_value, selected):
     """Exact (normalised) department match — ROTO never pulls in ROTOANIM."""
     value = (row_value or "").strip()

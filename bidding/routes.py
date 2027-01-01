@@ -83,7 +83,10 @@ def list_active_shows(current_user_id):
         return success(
             {
                 "rows": [
-                    {"sNo": offset + index, **row}
+                    {
+                        "sNo": offset + index,
+                        **{k: v for k, v in row.items() if k != "departments"},
+                    }
                     for index, row in enumerate(page, start=1)
                 ],
                 "total": len(filtered),
@@ -91,6 +94,7 @@ def list_active_shows(current_user_id):
                 "limit": limit,
                 "hasMore": offset + len(page) < len(filtered),
                 "summary": active_shows.summarize(filtered),
+                "departments": active_shows.summarize_departments(filtered),
                 "options": active_shows.filter_options(groups),
             }
         )

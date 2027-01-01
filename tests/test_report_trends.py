@@ -42,18 +42,31 @@ class Teams(unittest.TestCase):
 
 
 class Payload(unittest.TestCase):
-    def test_empty_buckets_are_zero_and_totals_come_from_rollup(self):
+    def test_distinct_counts_by_received_date(self):
+        def row(i, client, show, shot, tasks, day):
+            return {"grid_id": f"GRID{i}", "client_name": client, "show_name": show,
+                    "shot_code": shot, "tasks": tasks, "shots_received_date": day}
+
         rows = [
-            {"bucket": 3, "combined": 2, "t0": 2, "t1": 1},
-            {"bucket": 5, "combined": 2, "t0": 2, "t1": 0},
-            {"bucket": None, "combined": 2, "t0": 2, "t1": 1},
+            row(1, "120", "K_Pkg_1", "S1", "Roto", date(2026, 3, 2)),
+            row(2, "120", "K_Pkg_2", "S1", "Paint", date(2026, 3, 9)),
+            row(3, "120", "K_Pkg_2", "S2", "Roto", date(2026, 5, 9)),
+            row(4, "271", "RC", "S1", "Roto, Paint", date(2026, 5, 9)),
+            row(5, "999", "Other", "S1", "Camera Track", date(2026, 5, 9)),
+            row(6, "999", "Old", "S1", "Roto", date(2024, 5, 9)),
         ]
-        with patch.object(t, "run_query", return_value=rows):
-            data = t.build_trends("year", "clients", ["ROTO", "PAINT"], date(2026, 6, 1))
+
+        def trends(metric):
+            with patch.object(t, "run_query", return_value=rows):
+                return t.build_trends("year", metric, ["ROTO", "PAINT"], date(2026, 6, 1))
+
+        data = trends("clients")
         roto, paint = data["teams"]
-        self.assertEqual(roto["values"], [0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0])
-        self.assertEqual(paint["values"], [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(roto["values"], [0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(paint["values"], [0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0])
         self.assertEqual((roto["total"], data["combined"]["total"]), (2, 2))
+        self.assertEqual(trends("shows")["combined"]["total"], 2)
+        self.assertEqual(trends("shots")["combined"]["total"], 3)
 
     def test_no_rows_or_no_teams(self):
         with patch.object(t, "run_query", return_value=[]):

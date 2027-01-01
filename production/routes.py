@@ -5,6 +5,7 @@ Tracks concerns distinct from the actual shot data.
 Includes role-based access control.
 """
 
+import logging
 from datetime import date, datetime, timedelta
 
 from flask import Blueprint, request
@@ -21,6 +22,7 @@ from common.audit import write_activity_log
 from common.cache_instance import cache
 from common.cell_history import (
     GRID_PRODUCTION,
+    GRID_PROJECTS,
     diff_values,
     new_batch_id,
     record_cell_changes,
@@ -44,6 +46,8 @@ from production import grid_filters
 from production import packages as pkg
 
 production_bp = Blueprint("production", __name__)
+
+log = logging.getLogger(__name__)
 
 # ─── Production Management Grid (Excel template columns) ───────────────────
 # Maps the 20 Excel-template columns, plus Client Approved Cost and Currency,
@@ -103,7 +107,7 @@ def _grid_to_json(row, sno=None):
         "eta": to_iso(row.get("eta")),
         "shotCode": row.get("shot_code"),
         "frames": row.get("frames"),
-        "tasks": row.get("tasks"),
+        "tasks": grid_filters.title_case_tasks(row.get("tasks")),
         "reviewNotes": row.get("review_notes"),
         "status": row.get("status"),
         "deliveredOn": to_iso(row.get("delivered_on")),
@@ -225,6 +229,10 @@ def get_production_grid_filter_options(current_user_id):
                 fetch_all=True,
             ) or []
             values[key] = [r["v"] for r in rows]
+        # "ROTO" and "roto" are one option, spelled "Roto".
+        values["tasks"] = list(
+            dict.fromkeys(grid_filters.title_case_tasks(v) for v in values["tasks"])
+        )
 
         values["currency"] = list_currencies()
 
@@ -386,6 +394,8 @@ def _validate_grid_value(client_key, db_column, value, currencies=None):
         if known is None:
             return False, None, f"'{value}' is not in the currency list. Add it first."
         return True, known, None
+    if client_key == "tasks":
+        return True, grid_filters.title_case_tasks(value), None
     return True, str(value).strip(), None
 
 
@@ -418,6 +428,7 @@ def sync_production_grid(current_user_id):
     updated_count = 0
     errors = []
     cell_errors = []
+    regroup = []  # rows whose Client / Show changed
     # Read the currency list once per request, and only when it is needed.
     currencies = (
         list_currencies()
@@ -496,6 +507,8 @@ def sync_production_grid(current_user_id):
             new_json = _grid_to_json(new_row) or {}
             if "shotsReceivedDate" in saved_fields and new_row.get("package_id"):
                 _refresh_package_received_date(new_row["package_id"])
+            if "client" in saved_fields or "show" in saved_fields:
+                regroup.append(grid_id)
             record_cell_changes(
                 GRID_PRODUCTION,
                 grid_id,
@@ -517,9 +530,17 @@ def sync_production_grid(current_user_id):
         except Exception as e:
             errors.append({"row": idx, "error": str(e)})
 
+    moved = _regroup(regroup)
+    if moved:
+        safe_broadcast_rows_changed(GRID_PRODUCTION, user)
+    if updated_count:
+        _projects_changed()
+
     return success(
         {
             "updated": updated_count,
+            # Rows that now sit in another package: the grid reloads.
+            "regrouped": moved,
             "errors": errors,
             "cellErrors": cell_errors,
             "total": len(rows),
@@ -692,7 +713,7 @@ def _grid_db_params(row, status, currencies):
         to_sql_date(row.get("wipEta")),
         to_sql_date(row.get("eta")),
         _grid_int(row.get("frames")),
-        row.get("tasks"),
+        grid_filters.title_case_tasks(row.get("tasks")),
         row.get("reviewNotes"),
         status,
         to_sql_date(row.get("deliveredOn")),
@@ -719,6 +740,45 @@ def _refresh_package_received_date(package_id):
         conn.close()
 
 
+def _regroup(grid_ids):
+    """Put rows whose Client / Show changed into the package that matches."""
+    if not grid_ids:
+        return []
+    conn = get_db()
+    try:
+        cursor = conn.cursor(dictionary=True, buffered=True)
+        conn.start_transaction()
+        moved = pkg.regroup_rows(cursor, grid_ids)
+        conn.commit()
+        return moved
+    except Exception:
+        # The edit itself is saved; the next change to the row retries this.
+        conn.rollback()
+        log.exception("Could not regroup production rows %s", grid_ids)
+        return []
+    finally:
+        conn.close()
+
+
+def _projects_changed():
+    """Open Projects grids show live Production rows: have them reload. No
+    user is named, so the editor's own Projects tab refreshes too."""
+    safe_broadcast_rows_changed(GRID_PROJECTS)
+
+
+def _fits_package(cursor, package_id, client_name, show_name):
+    """Can a new row with this Client + Show join the package? A row typed
+    with another Show goes to that Show's own package instead."""
+    if package_id is None:
+        return False
+    cursor.execute(
+        f"SELECT client_name, package_name FROM {pkg.PACKAGES_TABLE} WHERE id = %s",
+        (package_id,),
+    )
+    package = cursor.fetchone()
+    return bool(package) and pkg.belongs_to(client_name, show_name, package)
+
+
 _PLACEMENTS = {"above", "below", "end"}
 
 
@@ -740,8 +800,8 @@ def create_production_grid_row(current_user_id):
       that package moves down by one; other packages are untouched. If the
       anchor was deleted meanwhile the row is appended to ``packageId``.
     * ``packageId`` (or ``placement: end``): appended to that package.
-    * Neither: appended to the package matching Client + Show, which is
-      created when there is none.
+    * Neither, or the row's Client / Show name another package: appended to
+      the package matching Client + Show, which is created when there is none.
 
     The response carries the new row's ``shotId`` (its permanent id),
     ``packageId``, ``sNo`` and ``renumbered`` (``[{id, sNo}]`` of rows that
@@ -834,6 +894,7 @@ def create_production_grid_row(current_user_id):
                     {"source": "manual create", "status": status},
                 )
                 safe_broadcast_rows_changed(GRID_PRODUCTION, user)
+                _projects_changed()
                 return success(
                     {
                         "shotId": existing["grid_id"],
@@ -852,7 +913,9 @@ def create_production_grid_row(current_user_id):
                 (anchor_id,),
             )
             anchor = cursor.fetchone()
-            if anchor and anchor.get("package_id") is not None:
+            if anchor and _fits_package(
+                cursor, anchor.get("package_id"), client_name, show_name
+            ):
                 package_id = int(anchor["package_id"])
                 pkg.lock_package(cursor, package_id)
                 # Re-read under the lock with a *locking* read: a plain read
@@ -866,7 +929,9 @@ def create_production_grid_row(current_user_id):
                 if anchor and anchor.get("s_no") is not None:
                     s_no = int(anchor["s_no"]) + (1 if placement == "below" else 0)
                     renumbered = pkg.open_gap(cursor, package_id, s_no)
-        if package_id is None and requested_package is not None:
+        if package_id is None and _fits_package(
+            cursor, requested_package, client_name, show_name
+        ):
             if pkg.lock_package(cursor, requested_package):
                 package_id = requested_package
         if package_id is None:
@@ -915,6 +980,7 @@ def create_production_grid_row(current_user_id):
             },
         )
         safe_broadcast_rows_changed(GRID_PRODUCTION, user)
+        _projects_changed()
         return success(
             {
                 "shotId": grid_id,
@@ -1107,6 +1173,7 @@ def bulk_upsert_production_grid(current_user_id):
 
     if created:
         safe_broadcast_rows_changed(GRID_PRODUCTION, get_user(current_user_id))
+        _projects_changed()
     return success(
         {
             "created": created,
@@ -1161,6 +1228,7 @@ def delete_production_grid_row(current_user_id, grid_id):
             grid_id,
         )
         safe_broadcast_rows_changed(GRID_PRODUCTION, user)
+        _projects_changed()
         return success(
             {
                 "message": "Grid row deleted successfully",
@@ -1242,6 +1310,7 @@ def bulk_delete_production_grid(current_user_id):
 
     if deleted:
         safe_broadcast_rows_changed(GRID_PRODUCTION, user)
+        _projects_changed()
     return success(
         {
             "message": f"Deleted {deleted} row(s), skipped {skipped}.",

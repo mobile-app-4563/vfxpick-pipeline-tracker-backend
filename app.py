@@ -106,6 +106,7 @@ def create_app() -> Flask:
     from bidding.routes import bidding_bp
     from dashboard.routes import dashboard_bp
     from projects.routes import projects_bp
+    from projects.assignment_routes import project_assignments_bp
     from tasks.routes import tasks_bp
     from teams.routes import teams_bp
     from review.routes import review_bp
@@ -126,6 +127,7 @@ def create_app() -> Flask:
     app.register_blueprint(bidding_bp, url_prefix="/api/bidding")
     app.register_blueprint(dashboard_bp, url_prefix="/api/dashboard")
     app.register_blueprint(projects_bp, url_prefix="/api/projects")
+    app.register_blueprint(project_assignments_bp, url_prefix="/api/projects")
     app.register_blueprint(tasks_bp, url_prefix="/api/tasks")
     app.register_blueprint(teams_bp, url_prefix="/api/teams")
     

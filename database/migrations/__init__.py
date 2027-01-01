@@ -28,6 +28,7 @@ _MIGRATIONS = [
     ("017_cell_change_history", "migration_017_cell_change_history.sql"),
     ("018_production_packages", "migration_018_production_packages.sql"),
     ("019_client_cost_internal_status", "migration_019_client_cost_internal_status.sql"),
+    ("020_project_shot_assignments", "migration_020_project_shot_assignments.sql"),
 ]
 
 # Serialises concurrent starts (Flask's debug reloader runs two processes).

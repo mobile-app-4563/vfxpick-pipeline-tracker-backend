@@ -2,8 +2,9 @@
 (week / month view) or per month (year view).
 
 * A *team* is a shot-pipeline department, as in the Teams module.
-* A shot belongs to the day it was allocated (``shots.allocated_date``), the
-  same date every other report filters on. Shots without one are in no period.
+* The data is Production Management: rows whose Client Status is Delivered or
+  WIP, placed on the X-axis by their Shots Received Date. Rows without one are
+  in no period.
 * Every number is a distinct count, so nothing is counted twice: a ROTO,PAINT
   shot counts once for each team and once in the combined figure, and a client
   with ten shots in a period is one client.
@@ -12,21 +13,37 @@
 """
 
 import calendar
+from collections import defaultdict
 from datetime import date, timedelta
 
+from bidding.active_shows import split_package
 from common.constants import BROAD_ACCESS_ROLES
 from common.db_utils import run_query
+from production.grid_filters import normalize_grid_tasks, repair_stored_month_day
 
 PERIODS = ("week", "month", "year")
 
-# Metric -> the column(s) whose distinct values are counted. A shot is a Shot
-# ID within a show (its ROTO row and its PAINT row are one shot), the same
-# rule as Active Shows.
-METRICS = {
-    "shows": ("s.show_id",),
-    "shots": ("s.show_id", "s.shot_code"),
-    "clients": ("sh.client_id",),
-}
+METRICS = ("shows", "shots", "clients")
+
+
+def _key(text):
+    return " ".join(str(text or "").split()).lower()
+
+
+def _identity(metric, row):
+    """What a row counts as, or None when it has no value for the metric.
+
+    The packages of a show are one show and a shot is a Shot ID within it (its
+    ROTO row and its PAINT row are one shot), the same rules as Active Shows.
+    """
+    client = _key(row.get("client_name"))
+    if metric == "clients":
+        return client or None
+    show = _key(split_package(row.get("show_name"))[0])
+    if metric == "shows":
+        return (client, show) if show else None
+    code = _key(row.get("shot_code"))
+    return (client, show, code) if code else (client, show, row["grid_id"], "row")
 
 
 def period_bounds(period, anchor):
@@ -60,47 +77,52 @@ def visible_teams(user, departments):
     return list(departments)
 
 
-def _fetch_counts(period, metric, teams, start, end):
-    """One row per bucket that has shots, plus the ROLLUP row (bucket NULL)
-    holding the distinct counts of the whole period."""
-    bucket = "MONTH(s.allocated_date)" if period == "year" else "DATE(s.allocated_date)"
-    first, *rest = METRICS[metric]
-    # Tolerates "ROTO, PAINT" as well as "ROTO,PAINT".
-    in_team = "FIND_IN_SET(%s, REPLACE(s.department, ', ', ','))"
-
-    # COUNT(DISTINCT ...) skips NULLs, so a shot outside the team is ignored.
-    team_counts = ", ".join(
-        f"COUNT(DISTINCT {', '.join([f'CASE WHEN {in_team} THEN {first} END', *rest])}) AS t{i}"
-        for i in range(len(teams))
-    )
+def _fetch_rows():
+    # LIKE: the grid keeps the sheet's spelling, e.g. "Delivererd".
     return run_query(
-        f"""
-        SELECT {bucket} AS bucket,
-               COUNT(DISTINCT {', '.join(METRICS[metric])}) AS combined,
-               {team_counts}
-        FROM shots s
-        JOIN shows sh ON s.show_id = sh.show_id
-        WHERE s.allocated_date >= %s AND s.allocated_date < %s
-          AND ({' OR '.join([in_team] * len(teams))})
-        GROUP BY bucket WITH ROLLUP
+        """
+        SELECT grid_id, client_name, show_name, shot_code, tasks,
+               shots_received_date
+        FROM production_grid
+        WHERE shots_received_date IS NOT NULL
+          AND (LOWER(TRIM(status)) = 'wip' OR LOWER(TRIM(status)) LIKE %s)
         """,
-        (*teams, start, end + timedelta(days=1), *teams),
+        ("deliver%",),
         fetch_all=True,
     ) or []
+
+
+def _collect(period, metric, teams, start, end):
+    """{(bucket or None for the whole period, team or None for all): {items}}"""
+    wanted = {" ".join(t.upper().split()): t for t in teams}
+    found = defaultdict(set)
+    for row in _fetch_rows() if teams else []:
+        # The date the grid shows: old imports hold the day in the year.
+        day = repair_stored_month_day(row["shots_received_date"])
+        if day is None or not start <= day <= end:
+            continue
+        item = _identity(metric, row)
+        tasks = [t.strip() for t in normalize_grid_tasks(row.get("tasks")).split(",")]
+        row_teams = [wanted[t] for t in tasks if t in wanted]
+        if item is None or not row_teams:
+            continue
+        for bucket in (day.month if period == "year" else day, None):
+            for team in (*row_teams, None):
+                found[bucket, team].add(item)
+    return found
 
 
 def build_trends(period, metric, teams, anchor):
     """Chart payload: every bucket of the period is present, 0 when empty."""
     start, end = period_bounds(period, anchor)
     buckets = bucket_dates(period, start, end)
-    rows = _fetch_counts(period, metric, teams, start, end) if teams else []
-    by_bucket = {row["bucket"]: row for row in rows}
+    found = _collect(period, metric, teams, start, end)
 
-    def series(column):
+    def series(team):
         keys = [b.month if period == "year" else b for b in buckets]
         return {
-            "values": [int(by_bucket.get(key, {}).get(column) or 0) for key in keys],
-            "total": int(by_bucket.get(None, {}).get(column) or 0),
+            "values": [len(found.get((key, team), ())) for key in keys],
+            "total": len(found.get((None, team), ())),
         }
 
     return {
@@ -109,6 +131,6 @@ def build_trends(period, metric, teams, anchor):
         "startDate": start.isoformat(),
         "endDate": end.isoformat(),
         "buckets": [b.isoformat() for b in buckets],
-        "teams": [{"team": team, **series(f"t{i}")} for i, team in enumerate(teams)],
-        "combined": series("combined"),
+        "teams": [{"team": team, **series(team)} for team in teams],
+        "combined": series(None),
     }
